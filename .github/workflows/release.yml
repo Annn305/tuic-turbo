@@ -214,9 +214,38 @@ jobs:
           name: "TUIC ${{ steps.meta.outputs.tag }}"
           generate_release_notes: true
           body: |
-            ## TUIC v2.1.0-turbo Prebuilt Server Binaries
+            ## TUIC ${{ steps.meta.outputs.tag }} 预编译服务端二进制（简体中文导览）
 
-            Built cleanly on `ubuntu-22.04` (`GLIBC <= 2.35`, compatible with Debian 12+ / Ubuntu 22.04+) from pinned upstream commits with `--features jemallocator`.
+            面向**普通跨境弱网（`~200 ms RTT`、`0.5%–3%` 随机微丢包、ECMP 乱序）**与**低配小内存 VPS（`1 vCPU / 512 MiB–1 GiB`、`GLIBC <= 2.35`，兼容 Debian 12+ / Ubuntu 22.04+）**深度优化的 [`Itsusinn/tuic v2.1.0`](https://github.com/Itsusinn/tuic)（`quiche` 后端）模块化构建发行版，默认启用 `opt-level = 3`、`lto = "thin"` 与 `--features jemallocator`。
+
+            ### 核心特性与痛点解决
+            - **拥塞控制彻底解锁**：恢复修复版 BBRv1（`bbr`），新增跨洋专调 `bbr_turbo`（`ExtraAcked` 补偿 + `0.5×BDP` 平滑 `ProbeRTT` + `<3%` 微丢包快通），并彻底打破 `bbr2_turbo` 七环棘轮塌缩死锁。
+            - **QUIC Careful Resume 热起步**：按 `(User UUID, ClientSubnet)` 严格隔离缓存历史带宽，配合 RTT 校验、恢复期临时 pacing 与 Safe Retreat 回退护栏（晚高峰 `10 MB` 冷启突发实测 **+217.9%**）。
+            - **内存 2 秒归还与 `rc=56` 根治**：`LegacyRecovery::recent_lost` 队列解耦 + 懒惰 `shrink_to`、`max_outstanding_sent_packets = 100000`、`3:1` 非对称接收窗、`1/3` 提前续窗（`early_window_update`）与 `jemallocator` 物理页快速归还。
+            - **全链路零拷贝 + SJF + 小火箭单流隔离**：`stream_send_zc` 零拷贝发送、自适应 SJF 短流抢占（`16/127/200`）与已认证连接单流 `STOP_SENDING` 隔离（防止 iOS Shadowrocket `[0x05, 0xC1]` 连坐踢断全连接）。
+
+            ### 产物选型与重要提醒
+            - **`tuic-server-linux-x86_64.tar.gz`**：通用 x86-64 基线（兼容性最强）
+            - **`tuic-server-linux-x86_64-v3.tar.gz`**：现代 Intel（Haswell+）/ AMD（EPYC）高性能版（需 AVX2/FMA/BMI2）
+            - **`tuic-server-linux-x86_64-ivybridge.tar.gz`**：老一代 Intel Xeon E5 v2 / Ivy Bridge 专用版（**若宿主机无 `avx2` 请勿运行 `-v3`，否则会触发 `SIGILL` 非法指令崩溃**）
+            - **`tuic-server-linux-aarch64.tar.gz`**：ARM64（Oracle Ampere / AWS Graviton / 树莓派）
+
+            ### 中文文档直达
+            - [简体中文主页](https://github.com/Annn305/tuic-turbo/blob/main/README.md) · [架构设计与补丁源码剖析](https://github.com/Annn305/tuic-turbo/blob/main/docs/ARCHITECTURE.zh-CN.md) · [调优指南与实测矩阵](https://github.com/Annn305/tuic-turbo/blob/main/docs/TUNING_AND_BENCHMARKS.zh-CN.md) · [客户端兼容性（Shadowrocket / Mihomo）](https://github.com/Annn305/tuic-turbo/blob/main/docs/CLIENT_COMPATIBILITY.zh-CN.md)
+
+            > 如使用本发行版产物或 `[backend.quiche.turbo]` 遇到问题，请在本仓库 [`Annn305/tuic-turbo/issues`](https://github.com/Annn305/tuic-turbo/issues) 反馈，切勿打扰上游原作者。
+
+            ---
+
+            ## TUIC ${{ steps.meta.outputs.tag }} Prebuilt Server Binaries
+
+            Modular cross-ocean enhancement build of `Itsusinn/tuic v2.1.0` (`quiche` backend) for lossy cross-ocean routes and lightweight VPS instances (`GLIBC <= 2.35`, compatible with Debian 12+ / Ubuntu 22.04+, built with `opt-level = 3`, `lto = "thin"`, and `--features jemallocator`).
+
+            ### What's New & Pain Points Solved
+            - **Congestion Control**: Restores bug-fixed BBRv1 (`bbr`), adds cross-ocean `bbr_turbo` (`ExtraAcked` + smooth `0.5×BDP` `ProbeRTT` + `<3%` micro-loss tolerance), and unlocks `bbr2_turbo` (breaking the 7-link `bbr2_gcongestion` collapse on random micro-loss routes).
+            - **QUIC Careful Resume**: Per-`(User UUID, ClientSubnet)` BBR warm-start cache with RTT validation, temporary `pacing_during_resume`, and RTT/loss Safe Retreat guardrails (`+217.9%` evening-peak 10 MB cold bursts).
+            - **Memory & `rc=56` Fix**: `LegacyRecovery::recent_lost` queue decoupling + lazy `shrink_to`, `max_outstanding_sent_packets = 100000`, `3:1` asymmetric receive windows, `early_window_update` (`1/3`), and `jemallocator`.
+            - **Zero-Copy + SJF + Client Isolation**: `BridgeDriver::stream_send_zc`, adaptive SJF stream priority (`16 / 127 / 200`), and single-stream `STOP_SENDING` isolation for malformed streams on authenticated connections (preventing iOS Shadowrocket session kicks).
 
             ### Artifacts
             - `tuic-server-linux-x86_64.tar.gz` — Generic x86-64 baseline (widest CPU compatibility)
@@ -230,14 +259,14 @@ jobs:
             sha256sum -c SHA256SUMS.txt --ignore-missing
             ```
 
-            ### Upstream Attribution & License
-            This project is an open, auditable modular patchset built upon the foundational work of:
+            ### Upstream Attribution & Community Notice
+            This repository distributes transparent modular `.patch` series rather than replacing upstream TUIC. Full credit and respect to:
             - [`EAimTY`](https://github.com/EAimTY) — Original TUIC protocol & Rust implementation
             - [`Itsusinn/tuic`](https://github.com/Itsusinn/tuic) `v2.1.0` (`d1f0ca83`) · `GPL-3.0`
             - [`rust-proxy/wind`](https://github.com/rust-proxy/wind) (`5ca876ae`) · `AGPL-3.0`
             - [`rust-proxy/quiche`](https://github.com/rust-proxy/quiche) (`4a75e1e0`) · `BSD-2-Clause`
-            - Please report patch-specific issues in `Annn305/tuic-turbo` rather than upstream repositories.
-            - Combined binaries are licensed under `AGPL-3.0`. See `LICENSE` and `THIRD_PARTY_NOTICES.md` inside each archive.
+
+            Please report issues related to these patches in `Annn305/tuic-turbo` instead of upstream repositories. Combined binaries are licensed under `AGPL-3.0` (see `LICENSE` and `THIRD_PARTY_NOTICES.md` inside each archive).
           files: |
             artifacts/*.tar.gz
             artifacts/*.tar.gz.sha256

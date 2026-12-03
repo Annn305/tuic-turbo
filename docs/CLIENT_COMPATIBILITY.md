@@ -1,6 +1,6 @@
 # Client Compatibility Guide (`TUIC v2.1.0-turbo`)
 
-[← Back to README](../README.md) · [简体中文主页](../README.zh-CN.md) · [Architecture](ARCHITECTURE.md) · [Tuning & Benchmarks](TUNING_AND_BENCHMARKS.md)
+[← English Home](../README.en.md) · [简体中文主页](../README.md) · [中文客户端兼容性](CLIENT_COMPATIBILITY.zh-CN.md) · [Architecture](ARCHITECTURE.md) · [Tuning & Benchmarks](TUNING_AND_BENCHMARKS.md)
 
 ---
 

@@ -1,6 +1,6 @@
 # Tuning & Benchmarks (`TUIC v2.1.0-turbo`)
 
-[← Back to README](../README.md) · [简体中文主页](../README.zh-CN.md) · [Architecture](ARCHITECTURE.md) · [Client Compatibility](CLIENT_COMPATIBILITY.md)
+[← English Home](../README.en.md) · [简体中文主页](../README.md) · [中文调优与压测](TUNING_AND_BENCHMARKS.zh-CN.md) · [Architecture](ARCHITECTURE.md) · [Client Compatibility](CLIENT_COMPATIBILITY.md)
 
 ---
 

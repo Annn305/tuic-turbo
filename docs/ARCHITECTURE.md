@@ -1,6 +1,6 @@
 # Architecture & Patch Deep-Dive (`TUIC v2.1.0-turbo`)
 
-[← Back to README](../README.md) · [简体中文主页](../README.zh-CN.md) · [Tuning & Benchmarks](TUNING_AND_BENCHMARKS.md) · [Client Compatibility](CLIENT_COMPATIBILITY.md)
+[← English Home](../README.en.md) · [简体中文主页](../README.md) · [中文架构文档](ARCHITECTURE.zh-CN.md) · [Tuning & Benchmarks](TUNING_AND_BENCHMARKS.md) · [Client Compatibility](CLIENT_COMPATIBILITY.md)
 
 This document details the engineering architecture across the **9 modular patches** in `TUIC v2.1.0-turbo` spanning `quiche`, `wind`, and `tuic`.
 
