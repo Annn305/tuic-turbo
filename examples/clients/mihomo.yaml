@@ -1,0 +1,42 @@
+# Desensitized Mihomo (Clash Meta / Clash Verge Rev / FlClash) client snippet
+# Replace `your-server.example.com`, port, UUID, and password with your own values.
+
+proxies:
+  - name: "TUIC-Turbo"
+    type: tuic
+    server: your-server.example.com
+    port: 443
+    uuid: "00000000-0000-4000-8000-000000000000"
+    password: "CHANGE_ME_PASSWORD"
+    sni: your-server.example.com
+    alpn:
+      - h3
+    skip-cert-verify: false
+    congestion-controller: bbr
+    udp-relay-mode: native
+    reduce-rtt: false
+    fast-open: true
+    max-udp-relay-packet-size: 1350
+    max-open-streams: 100
+    heartbeat-interval: 8000
+    request-timeout: 10000
+    # Optional ECH configuration (if server enables ECH):
+    # ech-opts:
+    #   enable: true
+    #   config: "<BASE64_ECH_CONFIG>"
+
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies:
+      - "TUIC-Turbo"
+      - "DIRECT"
+
+rules:
+  # Prevent QUIC-over-QUIC double congestion for non-CN HTTP/3 traffic
+  - AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((OR,((GEOSITE,cn),(GEOIP,CN,no-resolve)))))),REJECT
+  - GEOSITE,private,DIRECT
+  - GEOIP,private,DIRECT,no-resolve
+  - GEOSITE,cn,DIRECT
+  - GEOIP,CN,DIRECT,no-resolve
+  - MATCH,PROXY

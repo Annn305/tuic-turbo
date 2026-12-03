@@ -1,0 +1,31 @@
+# =============================================================================
+# TUIC v2.1.0-turbo Minimal Quick-Start Configuration
+# =============================================================================
+# Compiled-in turbo defaults (SJF, zero-copy, relaxed loss threshold, 100k sent
+# packet tracking, 512 uni/bi streams, 8 MiB socket buffers) are enabled
+# automatically without repeating the full `[backend.quiche.turbo]` table.
+
+log_level = "warn"
+server = "[::]:443"
+udp_relay_ipv6 = true
+dual_stack = true
+zero_rtt_handshake = false
+
+[users]
+"00000000-0000-4000-8000-000000000000" = "CHANGE_ME_STRONG_PASSWORD"
+
+[tls]
+certificate = "/etc/tuic/cert.pem"
+private_key = "/etc/tuic/key.pem"
+alpn = ["h3"]
+
+[backend]
+mode = "quiche"
+
+[backend.quiche]
+zero_rtt = false
+
+[backend.quiche.congestion_control]
+controller = "bbr_turbo"
+# 150 packets * 1350 bytes = 202500 bytes
+initial_window = 202500

@@ -1,0 +1,1059 @@
+diff --git a/crates/wind-core/src/quic.rs b/crates/wind-core/src/quic.rs
+index fcf1f65..cfc7cf2 100644
+--- a/crates/wind-core/src/quic.rs
++++ b/crates/wind-core/src/quic.rs
+@@ -10,24 +10,31 @@ pub enum QuicCongestionControl {
+ 	#[default]
+ 	Default,
+ 	Bbr,
++	BbrTurbo,
+ 	BbrV2,
++	BbrV2Turbo,
+ 	Cubic,
+ 	Reno,
+ }
+ 
+ /// Parse a QUIC congestion-control algorithm name (case-insensitive).
+ ///
+-/// Accepts `default` (or empty), `bbr`, `bbrv2`/`bbr2`, `cubic`, `reno`.
++/// Accepts `default` (or empty), `bbr`, `bbr_turbo`, `bbrv2`/`bbr2`,
++/// `bbr2_turbo`/`bbrv2_turbo`, `cubic`, `reno`.
+ /// Exposed so configuration front-ends can map a string field onto the
+ /// [`QuicCongestionControl`] enum without depending on a concrete QUIC backend.
+ pub fn parse_congestion_control(s: &str) -> eyre::Result<QuicCongestionControl> {
+ 	Ok(match s.trim().to_ascii_lowercase().as_str() {
+ 		"" | "default" => QuicCongestionControl::Default,
+ 		"bbr" => QuicCongestionControl::Bbr,
++		"bbr_turbo" | "bbr1_turbo" => QuicCongestionControl::BbrTurbo,
+ 		"bbr2" | "bbrv2" => QuicCongestionControl::BbrV2,
++		"bbr2_turbo" | "bbrv2_turbo" => QuicCongestionControl::BbrV2Turbo,
+ 		"cubic" => QuicCongestionControl::Cubic,
+-		"reno" => QuicCongestionControl::Reno,
+-		other => eyre::bail!("unknown quic_congestion_control {other:?} (expected default|bbr|bbrv2|cubic|reno)"),
++		"reno" | "newreno" | "new_reno" => QuicCongestionControl::Reno,
++		other => eyre::bail!(
++			"unknown quic_congestion_control {other:?} (expected default|bbr|bbr_turbo|bbr2|bbr2_turbo|cubic|reno)"
++		),
+ 	})
+ }
+ 
+@@ -40,8 +47,10 @@ mod tests {
+ 		assert_eq!(parse_congestion_control("").unwrap(), QuicCongestionControl::Default);
+ 		assert_eq!(parse_congestion_control("default").unwrap(), QuicCongestionControl::Default);
+ 		assert_eq!(parse_congestion_control("BBR").unwrap(), QuicCongestionControl::Bbr);
++		assert_eq!(parse_congestion_control("bbr_turbo").unwrap(), QuicCongestionControl::BbrTurbo);
+ 		assert_eq!(parse_congestion_control("bbr2").unwrap(), QuicCongestionControl::BbrV2);
+ 		assert_eq!(parse_congestion_control(" BbrV2 ").unwrap(), QuicCongestionControl::BbrV2);
++		assert_eq!(parse_congestion_control("bbr2_turbo").unwrap(), QuicCongestionControl::BbrV2Turbo);
+ 		assert_eq!(parse_congestion_control("cubic").unwrap(), QuicCongestionControl::Cubic);
+ 		assert_eq!(parse_congestion_control("reno").unwrap(), QuicCongestionControl::Reno);
+ 	}
+diff --git a/crates/wind-naive/src/lib.rs b/crates/wind-naive/src/lib.rs
+index 10186d2..3d50140 100644
+--- a/crates/wind-naive/src/lib.rs
++++ b/crates/wind-naive/src/lib.rs
+@@ -41,8 +41,8 @@ pub use socket_policy::{SocketInterface, SocketPolicy};
+ fn to_cronet(cc: QuicCongestionControl) -> CronetCongestionControl {
+ 	match cc {
+ 		QuicCongestionControl::Default => CronetCongestionControl::Default,
+-		QuicCongestionControl::Bbr => CronetCongestionControl::Bbr,
+-		QuicCongestionControl::BbrV2 => CronetCongestionControl::BbrV2,
++		QuicCongestionControl::Bbr | QuicCongestionControl::BbrTurbo => CronetCongestionControl::Bbr,
++		QuicCongestionControl::BbrV2 | QuicCongestionControl::BbrV2Turbo => CronetCongestionControl::BbrV2,
+ 		QuicCongestionControl::Cubic => CronetCongestionControl::Cubic,
+ 		QuicCongestionControl::Reno => CronetCongestionControl::Reno,
+ 	}
+diff --git a/crates/wind-quic/src/config.rs b/crates/wind-quic/src/config.rs
+index 0adaab0..d39f637 100644
+--- a/crates/wind-quic/src/config.rs
++++ b/crates/wind-quic/src/config.rs
+@@ -96,6 +96,125 @@ pub struct Bbr2gcConfig {
+ 	/// Set the expected packet send time to `now` instead of the computed
+ 	/// next-release time.
+ 	pub time_sent_set_to_now: Option<bool>,
++	/// Multiplicative decrease factor `beta`.
++	pub beta: Option<f32>,
++	/// Loss count needed to exit `PROBE_UP`.
++	pub probe_bw_full_loss_count: Option<usize>,
++	/// Base duration between ProbeBW cycles in milliseconds.
++	pub probe_bw_probe_base_duration_ms: Option<u64>,
++	/// Max rounds between ProbeBW cycles.
++	pub probe_bw_probe_max_rounds: Option<usize>,
++	/// `inflight_hi` headroom fraction in Cruise.
++	pub inflight_hi_headroom: Option<f32>,
++	/// Minimum `inflight_hi` floor as a ratio of `bdp0`.
++	pub inflight_hi_floor_bdp_ratio: Option<f32>,
++	/// Initial shift added to `probe_up_rounds` when raising `inflight_hi`.
++	pub probe_up_initial_step_shift: Option<u32>,
++	/// Number of cycles retained in `MaxBandwidthFilter` (2..=4).
++	pub max_bandwidth_filter_cycles: Option<usize>,
++	/// Add `max_ack_height` to queueing threshold.
++	pub add_ack_height_to_queueing_threshold: Option<bool>,
++	/// Ignore `inflight_hi` during `PROBE_UP`.
++	pub probe_up_ignore_inflight_hi: Option<bool>,
++	/// Exempt mild loss in `adapt_lower_bounds`.
++	pub micro_loss_lower_bound_exempt: Option<bool>,
++	/// Optional soft upper bound on cwnd in bytes (0 = unlimited).
++	pub max_cwnd_bytes: Option<usize>,
++}
++
++/// Custom tuning parameters for `bbr_turbo` (enhanced BBRv1).
++#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
++#[serde(default, deny_unknown_fields, rename_all = "snake_case")]
++pub struct Bbr1TurboConfig {
++	pub enable_extra_acked: bool,
++	pub extra_acked_max_bdp_ratio: f64,
++	pub probe_rtt_bdp_fraction: f64,
++	pub probe_rtt_interval_ms: u64,
++	pub micro_loss_threshold: f64,
++	pub startup_cwnd_gain: f64,
++	pub probe_bw_drain_gain: f64,
++	pub max_cwnd_bytes: usize,
++	pub bandwidth_ceiling_mbps: u64,
++}
++
++impl Default for Bbr1TurboConfig {
++	fn default() -> Self {
++		Self {
++			enable_extra_acked: true,
++			extra_acked_max_bdp_ratio: 0.5,
++			probe_rtt_bdp_fraction: 0.5,
++			probe_rtt_interval_ms: 15_000,
++			micro_loss_threshold: 0.03,
++			startup_cwnd_gain: 2.25,
++			probe_bw_drain_gain: 0.85,
++			max_cwnd_bytes: 0,
++			bandwidth_ceiling_mbps: 0,
++		}
++	}
++}
++
++/// Cross-ocean transport & driver tuning knobs for the quiche backend.
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++#[serde(default, deny_unknown_fields, rename_all = "snake_case")]
++pub struct TurboTuning {
++	/// Enable relaxed loss threshold on spurious loss (anti-ECMP reordering).
++	pub enable_relaxed_loss_threshold: bool,
++	/// Optional initial packet reordering threshold (RFC 9002 default: 3).
++	pub initial_packet_threshold: Option<u64>,
++	/// Advertised `max_ack_delay` transport parameter in milliseconds.
++	pub max_ack_delay_ms: u64,
++	/// Disable active connection migration (`false` allows NAT rebinding).
++	pub disable_active_migration: bool,
++	/// Advertised `active_connection_id_limit` transport parameter.
++	pub active_connection_id_limit: u64,
++	/// Bounded DATAGRAM send/recv queue length in `quiche`.
++	pub dgram_max_queue_len: usize,
++	/// Trigger `MAX_DATA`/`MAX_STREAM_DATA` early (`< window * 2 / 3`).
++	pub early_window_update: bool,
++	/// Enable SJF dynamic stream priority scheduling in `BridgeDriver`.
++	pub stream_priority_sjf: bool,
++	/// Byte threshold below which streams stay in SJF Tier 0 (high priority).
++	pub sjf_boost_bytes: u64,
++	/// Byte threshold at/above which streams move to SJF Tier 2 (elephant).
++	pub sjf_elephant_bytes: u64,
++	/// Enable zero-copy `stream_send_zc` in `BridgeDriver`.
++	pub zero_copy_stream_send: bool,
++	/// Optional soft upper bound on cwnd in bytes (0 = unlimited).
++	pub max_cwnd_bytes: usize,
++	/// Optional soft bandwidth ceiling in Mbps (0 = unlimited).
++	pub bandwidth_ceiling_mbps: u64,
++	/// Enable quiche pacing (defaults to `false`; kernel `fq` handles pacing).
++	pub enable_pacing: bool,
++	/// Requested UDP socket `SO_RCVBUF` size in bytes (0 = OS default).
++	pub socket_recv_buffer_size: usize,
++	/// Requested UDP socket `SO_SNDBUF` size in bytes (0 = OS default).
++	pub socket_send_buffer_size: usize,
++	/// Optional custom `bbr_turbo` (BBRv1) parameters.
++	pub bbr1: Option<Bbr1TurboConfig>,
++}
++
++impl Default for TurboTuning {
++	fn default() -> Self {
++		Self {
++			enable_relaxed_loss_threshold: true,
++			initial_packet_threshold: None,
++			max_ack_delay_ms: 10,
++			disable_active_migration: false,
++			active_connection_id_limit: 4,
++			dgram_max_queue_len: 2048,
++			early_window_update: true,
++			stream_priority_sjf: true,
++			sjf_boost_bytes: 65_536,
++			sjf_elephant_bytes: 1_048_576,
++			zero_copy_stream_send: true,
++			max_cwnd_bytes: 0,
++			bandwidth_ceiling_mbps: 0,
++			enable_pacing: false,
++			socket_recv_buffer_size: 8 * 1024 * 1024,
++			socket_send_buffer_size: 8 * 1024 * 1024,
++			bbr1: None,
++		}
++	}
+ }
+ 
+ /// Backend-neutral congestion-control tuning carried by [`TransportConfig`],
+@@ -177,6 +296,12 @@ pub struct TransportConfig {
+ 	/// Per-algorithm congestion-control tuning. Each backend applies the subset
+ 	/// it supports.
+ 	pub cc: CongestionTuning,
++	/// Optional UDP receive payload size override (quiche default: 1350).
++	pub max_recv_udp_payload_size: Option<usize>,
++	/// Optional UDP send payload size override (quiche default: 1350).
++	pub max_send_udp_payload_size: Option<usize>,
++	/// Cross-ocean transport & driver turbo tuning (quiche).
++	pub turbo: TurboTuning,
+ 	/// Advertise QUIC DATAGRAM (RFC 9221) support.
+ 	pub enable_datagram: bool,
+ 	/// Allow 0-RTT early data (resumption).
+@@ -191,7 +316,7 @@ impl Default for TransportConfig {
+ 			max_concurrent_bidi_streams: 100,
+ 			max_concurrent_uni_streams: 100,
+ 			send_window: 8 * 1024 * 1024,
+-			receive_window: 8 * 1024 * 1024,
++			receive_window: 6 * 1024 * 1024,
+ 			init_stream_receive_window: None,
+ 			max_stream_receive_window: None,
+ 			init_conn_receive_window: None,
+@@ -203,6 +328,9 @@ impl Default for TransportConfig {
+ 			congestion: QuicCongestionControl::default(),
+ 			initial_window: None,
+ 			cc: CongestionTuning::default(),
++			max_recv_udp_payload_size: None,
++			max_send_udp_payload_size: None,
++			turbo: TurboTuning::default(),
+ 			enable_datagram: true,
+ 			enable_0rtt: false,
+ 			alpn: vec![b"h3".to_vec()],
+diff --git a/crates/wind-quic/src/lib.rs b/crates/wind-quic/src/lib.rs
+index 7cdd796..0020927 100644
+--- a/crates/wind-quic/src/lib.rs
++++ b/crates/wind-quic/src/lib.rs
+@@ -37,7 +37,8 @@ pub mod prefixed;
+ pub mod traits;
+ 
+ pub use config::{
+-	Bbr2gcConfig, BbrBwLoReductionStrategy, CertSource, ClientTlsConfig, CongestionTuning, ServerTlsConfig, TransportConfig,
++	Bbr1TurboConfig, Bbr2gcConfig, BbrBwLoReductionStrategy, CertSource, ClientTlsConfig, CongestionTuning,
++	ServerTlsConfig, TransportConfig, TurboTuning,
+ };
+ pub use error::{QuicError, Result};
+ pub use prefixed::PrefixedRecv;
+diff --git a/crates/wind-quic/src/quiche/driver.rs b/crates/wind-quic/src/quiche/driver.rs
+index 88e08d2..cc45f90 100644
+--- a/crates/wind-quic/src/quiche/driver.rs
++++ b/crates/wind-quic/src/quiche/driver.rs
+@@ -225,15 +225,64 @@ impl SendPhase {
+ 	}
+ }
+ 
++/// Driver-level turbo knobs (zero-copy `stream_send_zc` and SJF priority).
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct DriverTurboConfig {
++	pub zero_copy_stream_send: bool,
++	pub stream_priority_sjf: bool,
++	pub sjf_boost_bytes: u64,
++	pub sjf_elephant_bytes: u64,
++}
++
++impl Default for DriverTurboConfig {
++	fn default() -> Self {
++		Self {
++			zero_copy_stream_send: true,
++			stream_priority_sjf: true,
++			sjf_boost_bytes: 65_536,
++			sjf_elephant_bytes: 1_048_576,
++		}
++	}
++}
++
++impl DriverTurboConfig {
++	pub(crate) fn from_turbo(t: &crate::config::TurboTuning) -> Self {
++		Self {
++			zero_copy_stream_send: t.zero_copy_stream_send,
++			stream_priority_sjf: t.stream_priority_sjf,
++			sjf_boost_bytes: t.sjf_boost_bytes,
++			sjf_elephant_bytes: t.sjf_elephant_bytes.max(t.sjf_boost_bytes),
++		}
++	}
++}
++
++/// Compute `(tier, urgency, incremental)` for SJF stream scheduling.
++#[inline]
++fn sjf_priority(total_sent: u64, boost_bytes: u64, elephant_bytes: u64) -> (u8, u8, bool) {
++	if total_sent < boost_bytes {
++		(0, 16, false)
++	} else if total_sent < elephant_bytes {
++		(1, 127, true)
++	} else {
++		(2, 200, true)
++	}
++}
++
+ /// Per-stream bridge state held by the driver.
+ struct StreamIo {
+ 	/// Driver → handle (peer's data). `None` once EOF/reset has been delivered.
+ 	recv: Option<ReceiveHalf>,
+-	/// Handle → driver data awaiting `stream_send`.
++	/// Handle → driver data awaiting `stream_send` / `stream_send_zc`.
+ 	out_queue: VecDeque<Bytes>,
+ 	/// Total bytes currently buffered in `out_queue` (for the outbound cap).
+ 	out_queue_len: usize,
+ 	send: SendPhase,
++	/// Cumulative bytes written on this stream (for SJF priority tiers).
++	total_sent: u64,
++	/// Current SJF tier: 0 = short (<64 KiB), 1 = medium (<1 MiB), 2 = elephant.
++	priority_tier: u8,
++	/// Whether initial `qconn.stream_priority` has been applied.
++	priority_applied: bool,
+ }
+ 
+ impl StreamIo {
+@@ -248,6 +297,9 @@ impl StreamIo {
+ 			out_queue: VecDeque::new(),
+ 			out_queue_len: 0,
+ 			send,
++			total_sent: 0,
++			priority_tier: 0,
++			priority_applied: false,
+ 		}
+ 	}
+ }
+@@ -296,6 +348,7 @@ enum HandshakeState {
+ /// The protocol-agnostic quiche driver.
+ pub(crate) struct BridgeDriver {
+ 	pub(crate) require_ech: bool,
++	turbo: DriverTurboConfig,
+ 	is_server: bool,
+ 	span: Span,
+ 	handshake: HandshakeState,
+@@ -330,7 +383,18 @@ pub(crate) struct BridgeDriver {
+ impl BridgeDriver {
+ 	/// Build a driver and the receiver that yields the connection handle once
+ 	/// the handshake completes.
++	#[cfg(test)]
+ 	pub(crate) fn new(is_server: bool, peer_addr: SocketAddr, span: Span) -> (Self, oneshot::Receiver<Handle>) {
++		Self::new_with_turbo(is_server, peer_addr, span, DriverTurboConfig::default())
++	}
++
++	/// Build a driver with explicit zero-copy and SJF priority settings.
++	pub(crate) fn new_with_turbo(
++		is_server: bool,
++		peer_addr: SocketAddr,
++		span: Span,
++		turbo: DriverTurboConfig,
++	) -> (Self, oneshot::Receiver<Handle>) {
+ 		let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+ 		let (accept_bi_tx, accept_bi_rx) = mpsc::unbounded_channel();
+ 		let (accept_uni_tx, accept_uni_rx) = mpsc::unbounded_channel();
+@@ -354,6 +418,7 @@ impl BridgeDriver {
+ 		let (est_tx, est_rx) = oneshot::channel();
+ 		let driver = Self {
+ 			require_ech: false,
++			turbo,
+ 			is_server,
+ 			span,
+ 			handshake: HandshakeState::Negotiating { ready: est_tx, handle },
+@@ -568,40 +633,114 @@ impl BridgeDriver {
+ 		self.maybe_cleanup(sid);
+ 	}
+ 
++	/// Drain a stream's outbound queue via a caller-supplied zero-copy send
++	/// closure. Guarantees zero byte loss on `Error::Done` or partial writes
++	/// and breaks immediately on partial writes to prevent spin loops.
++	fn drain_out_queue_zc<F>(st: &mut StreamIo, mut send_zc: F) -> Result<usize, quiche::Error>
++	where
++		F: FnMut(Bytes) -> Result<(usize, Option<Bytes>), quiche::Error>,
++	{
++		let mut written_total = 0usize;
++		while let Some(front) = st.out_queue.front_mut() {
++			if front.is_empty() {
++				st.out_queue.pop_front();
++				continue;
++			}
++			let chunk_len = front.len();
++			// O(1) atomic refcount bump (zero memcpy). If `stream_send_zc`
++			// fails early with `Error::Done`, `front` remains intact in
++			// `out_queue` with zero bytes lost.
++			let chunk = front.clone();
++			match send_zc(chunk) {
++				Ok((0, _)) => break,
++				Ok((n, rem)) => {
++					let consumed = n.min(chunk_len);
++					written_total += consumed;
++					st.out_queue_len = st.out_queue_len.saturating_sub(consumed);
++					st.total_sent = st.total_sent.saturating_add(consumed as u64);
++					if let Some(remaining) = rem {
++						if remaining.is_empty() {
++							st.out_queue.pop_front();
++						} else {
++							*front = remaining;
++							// Partial write indicates capacity exhaustion; break to avoid spinning.
++							break;
++						}
++					} else if consumed >= chunk_len {
++						st.out_queue.pop_front();
++					} else {
++						front.advance(consumed);
++						break;
++					}
++				}
++				Err(quiche::Error::Done) => break,
++				Err(e) => return Err(e),
++			}
++		}
++		Ok(written_total)
++	}
++
+ 	fn write_stream(&mut self, qconn: &mut QuicheConnection, sid: u64) {
+ 		let mut rearm: Option<mpsc::Receiver<Bytes>> = None;
++		let turbo = self.turbo;
+ 		if let Some(st) = self.streams.get_mut(&sid)
+ 			&& !matches!(st.send, SendPhase::Absent)
+ 		{
+-			while let Some(front) = st.out_queue.front_mut() {
+-				if front.is_empty() {
+-					st.out_queue.pop_front();
+-					continue;
++			if turbo.stream_priority_sjf {
++				let (tier, urgency, incremental) =
++					sjf_priority(st.total_sent, turbo.sjf_boost_bytes, turbo.sjf_elephant_bytes);
++				if !st.priority_applied || tier != st.priority_tier {
++					let _ = qconn.stream_priority(sid, urgency, incremental);
++					st.priority_tier = tier;
++					st.priority_applied = true;
+ 				}
+-				match qconn.stream_send(sid, front.as_ref(), false) {
+-					Ok(0) => break,
+-					Ok(n) => {
+-						front.advance(n);
+-						st.out_queue_len -= n;
+-						if front.is_empty() {
+-							st.out_queue.pop_front();
+-						}
++			}
++
++			let send_result: Result<(), quiche::Error> = if turbo.zero_copy_stream_send {
++				Self::drain_out_queue_zc(st, |buf| qconn.stream_send_zc(sid, buf, false)).map(|_| ())
++			} else {
++				let mut err = Ok(());
++				while let Some(front) = st.out_queue.front_mut() {
++					if front.is_empty() {
++						st.out_queue.pop_front();
++						continue;
+ 					}
+-					Err(quiche::Error::Done) => break,
+-					Err(e) => {
+-						// The peer refused our send half (STOP_SENDING) or the
+-						// stream is otherwise unwritable. Drop the queued
+-						// data and mark the send side failed so the
+-						// back-channel is closed rather than re-armed —
+-						// the local writer's next `poll_write` then fails
+-						// instead of silently succeeding into a black hole.
+-						debug!(stream = sid, "stream_send error: {e}");
+-						st.out_queue.clear();
+-						st.out_queue_len = 0;
+-						st.send = SendPhase::FailedPendingFin;
+-						break;
++					match qconn.stream_send(sid, front.as_ref(), false) {
++						Ok(0) => break,
++						Ok(n) => {
++							front.advance(n);
++							st.out_queue_len -= n;
++							st.total_sent = st.total_sent.saturating_add(n as u64);
++							if front.is_empty() {
++								st.out_queue.pop_front();
++							}
++						}
++						Err(quiche::Error::Done) => break,
++						Err(e) => {
++							err = Err(e);
++							break;
++						}
+ 					}
+ 				}
++				err
++			};
++
++			if let Err(e) = send_result {
++				// The peer refused our send half (STOP_SENDING) or the
++				// stream is otherwise unwritable. Drop the queued data and
++				// mark the send side failed so the back-channel is closed.
++				debug!(stream = sid, "stream_send error: {e}");
++				st.out_queue.clear();
++				st.out_queue_len = 0;
++				st.send = SendPhase::FailedPendingFin;
++			} else if turbo.stream_priority_sjf {
++				// Update priority immediately if this write crossed a tier threshold.
++				let (tier, urgency, incremental) =
++					sjf_priority(st.total_sent, turbo.sjf_boost_bytes, turbo.sjf_elephant_bytes);
++				if tier != st.priority_tier {
++					let _ = qconn.stream_priority(sid, urgency, incremental);
++					st.priority_tier = tier;
++				}
+ 			}
+ 			if st.send.needs_fin() && st.out_queue.is_empty() {
+ 				match qconn.stream_send(sid, b"", true) {
+@@ -640,6 +779,23 @@ impl BridgeDriver {
+ 		}
+ 	}
+ 
++	/// Return active stream IDs ordered by SJF priority tier (lowest tier first)
++	/// when SJF scheduling is enabled so short interactive streams preempt
++	/// elephant downloads at the driver layer as well as in quiche.
++	fn ordered_stream_ids(&self) -> Vec<u64> {
++		if self.turbo.stream_priority_sjf {
++			let mut entries: Vec<(u8, u64)> = self
++				.streams
++				.iter()
++				.map(|(&sid, st)| (st.priority_tier, sid))
++				.collect();
++			entries.sort_unstable();
++			entries.into_iter().map(|(_, sid)| sid).collect()
++		} else {
++			self.streams.keys().copied().collect()
++		}
++	}
++
+ 	/// Update per-stream state after `stream_shutdown` and clean up finished
+ 	/// uni/bi streams immediately so stopped streams do not linger in `streams`.
+ 	fn apply_stream_shutdown_state(&mut self, sid: u64, write: bool) {
+@@ -929,7 +1085,7 @@ impl ApplicationOverQuic for BridgeDriver {
+ 			}
+ 		}
+ 
+-		let sids: Vec<u64> = self.streams.keys().copied().collect();
++		let sids: Vec<u64> = self.ordered_stream_ids();
+ 		for sid in &sids {
+ 			self.write_stream(qconn, *sid);
+ 		}
+@@ -1010,6 +1166,71 @@ mod tests {
+ 		assert_eq!(driver.pending_shutdowns.pop_front(), Some((10, false, 0)));
+ 	}
+ 
++	#[test]
++	fn zero_copy_drain_preserves_bytes_on_partial_write_and_done() {
++		let mut st = StreamIo::new(None, SendPhase::open());
++		st.out_queue.push_back(Bytes::from_static(b"abcdefghij"));
++		st.out_queue.push_back(Bytes::from_static(b"01234"));
++		st.out_queue_len = 15;
++
++		// 1. Error::Done must preserve all 15 bytes untouched.
++		let wrote = BridgeDriver::drain_out_queue_zc(&mut st, |_| Err(quiche::Error::Done)).unwrap();
++		assert_eq!(wrote, 0);
++		assert_eq!(st.out_queue_len, 15);
++		assert_eq!(st.out_queue.front().unwrap().as_ref(), b"abcdefghij");
++
++		// 2. Partial write (4 bytes) returns remaining 6 bytes and breaks without spinning.
++		let mut calls = 0;
++		let mut sent = Vec::new();
++		let wrote = BridgeDriver::drain_out_queue_zc(&mut st, |mut buf| {
++			calls += 1;
++			let head = buf.split_to(4);
++			sent.extend_from_slice(&head);
++			Ok((4, Some(buf)))
++		})
++		.unwrap();
++		assert_eq!(calls, 1, "partial write must break immediately to avoid spin loops");
++		assert_eq!(wrote, 4);
++		assert_eq!(st.out_queue_len, 11);
++		assert_eq!(st.out_queue.front().unwrap().as_ref(), b"efghij");
++
++		// 3. Full drain emits the exact remaining 11 bytes in order.
++		let wrote = BridgeDriver::drain_out_queue_zc(&mut st, |buf| {
++			let n = buf.len();
++			sent.extend_from_slice(&buf);
++			Ok((n, None))
++		})
++		.unwrap();
++		assert_eq!(wrote, 11);
++		assert!(st.out_queue.is_empty());
++		assert_eq!(st.out_queue_len, 0);
++		assert_eq!(st.total_sent, 15);
++		assert_eq!(sent, b"abcdefghij01234");
++	}
++
++	#[test]
++	fn sjf_priority_tiers_and_driver_ordering() {
++		assert_eq!(sjf_priority(0, 65_536, 1_048_576), (0, 16, false));
++		assert_eq!(sjf_priority(65_535, 65_536, 1_048_576), (0, 16, false));
++		assert_eq!(sjf_priority(65_536, 65_536, 1_048_576), (1, 127, true));
++		assert_eq!(sjf_priority(1_048_575, 65_536, 1_048_576), (1, 127, true));
++		assert_eq!(sjf_priority(1_048_576, 65_536, 1_048_576), (2, 200, true));
++
++		let (mut driver, _ready) = BridgeDriver::new(true, ([127, 0, 0, 1], 9).into(), Span::none());
++		let mut elephant = StreamIo::new(None, SendPhase::open());
++		elephant.priority_tier = 2;
++		let mut medium = StreamIo::new(None, SendPhase::open());
++		medium.priority_tier = 1;
++		let mut short = StreamIo::new(None, SendPhase::open());
++		short.priority_tier = 0;
++
++		driver.streams.insert(0, elephant);
++		driver.streams.insert(4, medium);
++		driver.streams.insert(8, short);
++
++		assert_eq!(driver.ordered_stream_ids(), vec![8, 4, 0]);
++	}
++
+ 	#[test]
+ 	fn closing_the_writer_preserves_abort_and_failed_write_semantics() {
+ 		let mut phase = SendPhase::open();
+diff --git a/crates/wind-quic/src/quiche/mod.rs b/crates/wind-quic/src/quiche/mod.rs
+index 5dfeb50..3bde625 100644
+--- a/crates/wind-quic/src/quiche/mod.rs
++++ b/crates/wind-quic/src/quiche/mod.rs
+@@ -24,7 +24,7 @@ use tokio_quiche::{
+ 	ConnectionParams,
+ 	metrics::DefaultMetrics,
+ 	quic::connect_with_config,
+-	settings::{BbrParamsField, CertificateKind, Hooks, QuicSettings, TlsCertificatePaths},
++	settings::{Bbr1TurboParamsField, BbrParamsField, CertificateKind, Hooks, QuicSettings, TlsCertificatePaths},
+ 	socket::Socket,
+ };
+ use tracing::warn;
+@@ -41,11 +41,40 @@ fn cc_name(cc: crate::config::QuicCongestionControl) -> &'static str {
+ 	match cc {
+ 		Default | Cubic => "cubic",
+ 		Bbr => "bbr",
++		BbrTurbo => "bbr_turbo",
+ 		BbrV2 => "bbr2",
++		BbrV2Turbo => "bbr2_turbo",
+ 		Reno => "reno",
+ 	}
+ }
+ 
++/// Convert [`Bbr1TurboConfig`](crate::config::Bbr1TurboConfig) to quiche's `Bbr1TurboParams`.
++pub fn quiche_bbr1_turbo_params(
++	c: &crate::config::Bbr1TurboConfig,
++	fallback_max_cwnd: usize,
++	fallback_bw_ceiling: u64,
++) -> tokio_quiche::quiche::Bbr1TurboParams {
++	tokio_quiche::quiche::Bbr1TurboParams {
++		enable_extra_acked: c.enable_extra_acked,
++		extra_acked_max_bdp_ratio: c.extra_acked_max_bdp_ratio,
++		probe_rtt_bdp_fraction: c.probe_rtt_bdp_fraction,
++		probe_rtt_interval_ms: c.probe_rtt_interval_ms,
++		micro_loss_threshold: c.micro_loss_threshold,
++		startup_cwnd_gain: c.startup_cwnd_gain,
++		probe_bw_drain_gain: c.probe_bw_drain_gain,
++		max_cwnd_bytes: if c.max_cwnd_bytes > 0 {
++			c.max_cwnd_bytes
++		} else {
++			fallback_max_cwnd
++		},
++		bandwidth_ceiling_mbps: if c.bandwidth_ceiling_mbps > 0 {
++			c.bandwidth_ceiling_mbps
++		} else {
++			fallback_bw_ceiling
++		},
++	}
++}
++
+ /// Convert the backend-neutral [`Bbr2gcConfig`](crate::config::Bbr2gcConfig)
+ /// onto quiche's native experimental `BbrParams`.
+ pub fn quiche_bbr_params(c: &crate::config::Bbr2gcConfig) -> tokio_quiche::quiche::BbrParams {
+@@ -86,6 +115,18 @@ pub fn quiche_bbr_params(c: &crate::config::Bbr2gcConfig) -> tokio_quiche::quich
+ 		time_sent_set_to_now: c.time_sent_set_to_now,
+ 		min_cwnd_packets: None,
+ 		rtt_jump_detector: None,
++		beta: c.beta,
++		probe_bw_full_loss_count: c.probe_bw_full_loss_count,
++		probe_bw_probe_base_duration_ms: c.probe_bw_probe_base_duration_ms,
++		probe_bw_probe_max_rounds: c.probe_bw_probe_max_rounds,
++		inflight_hi_headroom: c.inflight_hi_headroom,
++		inflight_hi_floor_bdp_ratio: c.inflight_hi_floor_bdp_ratio,
++		probe_up_initial_step_shift: c.probe_up_initial_step_shift,
++		max_bandwidth_filter_cycles: c.max_bandwidth_filter_cycles,
++		add_ack_height_to_queueing_threshold: c.add_ack_height_to_queueing_threshold,
++		probe_up_ignore_inflight_hi: c.probe_up_ignore_inflight_hi,
++		micro_loss_lower_bound_exempt: c.micro_loss_lower_bound_exempt,
++		max_cwnd_bytes: c.max_cwnd_bytes,
+ 	}
+ }
+ 
+@@ -96,28 +137,54 @@ fn quic_settings(t: &TransportConfig) -> QuicSettings {
+ 	s.initial_max_streams_bidi = t.max_concurrent_bidi_streams;
+ 	s.initial_max_streams_uni = t.max_concurrent_uni_streams;
+ 	s.cc_algorithm = cc_name(t.congestion).to_string();
+-	// Size the flow-control windows. The per-direction overrides take
+-	// precedence; each falls back to the legacy single `receive_window`. The
+-	// `max_*` windows are quiche's auto-tuning ceilings — only set when
+-	// explicitly configured so the default leaves quiche's built-in ceiling in
+-	// place.
++
++	// Asymmetric receive flow-control windows (default 3:1 sweet-spot:
++	// init_conn = 6 MiB, max_conn = 12 MiB, init_stream = 2 MiB, max_stream = 4 MiB).
++	// When only legacy `receive_window` is provided, derive a 3:1 stream window
++	// with a 1 MiB floor so one stream never starves the connection window.
++	const ONE_MIB: u64 = 1024 * 1024;
++	const DEFAULT_MAX_CONN_WIN: u64 = 12 * ONE_MIB;
++	const DEFAULT_MAX_STREAM_WIN: u64 = 4 * ONE_MIB;
+ 	let conn_init = t.init_conn_receive_window.unwrap_or(t.receive_window);
+-	let stream_init = t.init_stream_receive_window.unwrap_or(t.receive_window);
++	let stream_init = t
++		.init_stream_receive_window
++		.unwrap_or_else(|| (conn_init / 3).max(ONE_MIB).min(conn_init));
+ 	s.initial_max_data = conn_init;
+ 	s.initial_max_stream_data_bidi_local = stream_init;
+ 	s.initial_max_stream_data_bidi_remote = stream_init;
+ 	s.initial_max_stream_data_uni = stream_init;
+-	if let Some(max_conn) = t.max_conn_receive_window {
+-		s.max_connection_window = max_conn;
++	s.max_connection_window = t
++		.max_conn_receive_window
++		.unwrap_or(DEFAULT_MAX_CONN_WIN)
++		.max(conn_init);
++	s.max_stream_window = t
++		.max_stream_receive_window
++		.unwrap_or(DEFAULT_MAX_STREAM_WIN)
++		.max(stream_init);
++
++	if let Some(sz) = t.max_recv_udp_payload_size {
++		s.max_recv_udp_payload_size = sz;
+ 	}
+-	if let Some(max_stream) = t.max_stream_receive_window {
+-		s.max_stream_window = max_stream;
++	if let Some(sz) = t.max_send_udp_payload_size {
++		s.max_send_udp_payload_size = sz;
+ 	}
++
+ 	s.enable_dgram = t.enable_datagram;
++	s.dgram_recv_max_queue_len = t.turbo.dgram_max_queue_len;
++	s.dgram_send_max_queue_len = t.turbo.dgram_max_queue_len;
+ 	s.enable_early_data = t.enable_0rtt;
+ 	s.alpn = t.alpn.clone();
+ 
+-	// Per-algorithm congestion-control tuning. `None` leaves quiche's default.
++	// Cross-ocean transport turbo tuning.
++	s.enable_relaxed_loss_threshold = t.turbo.enable_relaxed_loss_threshold;
++	s.initial_packet_threshold = t.turbo.initial_packet_threshold;
++	s.max_ack_delay = t.turbo.max_ack_delay_ms;
++	s.disable_active_migration = t.turbo.disable_active_migration;
++	s.active_connection_id_limit = t.turbo.active_connection_id_limit;
++	s.early_window_update = t.turbo.early_window_update;
++	s.max_cwnd_bytes = t.turbo.max_cwnd_bytes;
++
++	// Per-algorithm congestion-control tuning.
+ 	let cc = &t.cc;
+ 	if let Some(limit) = cc.max_outstanding_sent_packets {
+ 		s.max_outstanding_sent_packets = Some(limit.get());
+@@ -125,15 +192,11 @@ fn quic_settings(t: &TransportConfig) -> QuicSettings {
+ 	if let Some(packets) = cc.initial_cwnd_packets {
+ 		s.initial_congestion_window_packets = packets;
+ 	} else if let Some(bytes) = cc.initial_cwnd_bytes {
+-		// Quiche multiplies the packet count by its send payload size in usize.
+-		// Keep byte-based windows within the BBR2 backend's 20,000-packet
+-		// ceiling.
+ 		let packets = bytes / s.max_send_udp_payload_size as u64;
+ 		s.initial_congestion_window_packets = packets.clamp(1, 20_000) as usize;
+ 	}
+-	if let Some(pacing) = cc.pacing {
+-		s.enable_pacing = pacing;
+-	}
++	// Never enable pacing by default; honor explicit override or `turbo.enable_pacing`.
++	s.enable_pacing = cc.pacing.unwrap_or(t.turbo.enable_pacing);
+ 	if let Some(rate) = cc.max_pacing_rate {
+ 		s.max_pacing_rate = Some(rate);
+ 	}
+@@ -146,6 +209,20 @@ fn quic_settings(t: &TransportConfig) -> QuicSettings {
+ 	if let Some(bbr) = &cc.bbr {
+ 		s.custom_bbr_params = BbrParamsField(Some(quiche_bbr_params(bbr)));
+ 	}
++	if let Some(bbr1) = &t.turbo.bbr1 {
++		s.custom_bbr1_turbo_params = Bbr1TurboParamsField(Some(quiche_bbr1_turbo_params(
++			bbr1,
++			t.turbo.max_cwnd_bytes,
++			t.turbo.bandwidth_ceiling_mbps,
++		)));
++	} else if t.turbo.max_cwnd_bytes > 0 || t.turbo.bandwidth_ceiling_mbps > 0 {
++		let default_bbr1 = crate::config::Bbr1TurboConfig::default();
++		s.custom_bbr1_turbo_params = Bbr1TurboParamsField(Some(quiche_bbr1_turbo_params(
++			&default_bbr1,
++			t.turbo.max_cwnd_bytes,
++			t.turbo.bandwidth_ceiling_mbps,
++		)));
++	}
+ 	s
+ }
+ 
+@@ -246,6 +323,7 @@ pub async fn bind_server_with_socket(
+ 	let mut stream = take_listener(listeners)?;
+ 
+ 	let (conn_tx, conn_rx) = mpsc::unbounded_channel();
++	let driver_turbo = driver::DriverTurboConfig::from_turbo(&transport.turbo);
+ 
+ 	tokio::spawn(async move {
+ 		loop {
+@@ -263,7 +341,7 @@ pub async fn bind_server_with_socket(
+ 				Ok(conn) => {
+ 					let peer = conn.peer_addr();
+ 					let span = tracing::info_span!("quiche-conn", peer = %peer);
+-					let (driver, est_rx) = BridgeDriver::new(true, peer, span);
++					let (driver, est_rx) = BridgeDriver::new_with_turbo(true, peer, span, driver_turbo);
+ 					conn.start(driver);
+ 					let conn_tx = conn_tx.clone();
+ 					// Forward the handle once the handshake completes, without
+@@ -365,7 +443,8 @@ pub async fn connect_with_session_and_socket(
+ 	params.session = session;
+ 
+ 	let span = tracing::info_span!("quiche-conn", peer = %peer);
+-	let (mut driver, est_rx) = BridgeDriver::new(false, peer, span);
++	let driver_turbo = driver::DriverTurboConfig::from_turbo(&transport.turbo);
++	let (mut driver, est_rx) = BridgeDriver::new_with_turbo(false, peer, span, driver_turbo);
+ 	driver.require_ech = tls_cfg.ech_config_list.is_some();
+ 
+ 	// `connect_with_config` resolves once the handshake completes; the driver's
+@@ -436,20 +515,24 @@ mod tests {
+ 
+ 	#[test]
+ 	fn quic_settings_window_fallback_to_receive_window() {
+-		// No per-direction override: init windows fall back to
+-		// `receive_window`; the auto-tuning ceilings stay at quiche's
+-		// built-in defaults.
+-		let defaults = QuicSettings::default();
++		// No per-direction override: connection init uses `receive_window`,
++		// stream init derives a 3:1 ratio (with a 1 MiB floor), and auto-tuning
++		// ceilings default to the 12 MiB / 4 MiB sweet-spot.
+ 		let t = TransportConfig {
+ 			receive_window: 5 * MIB,
+ 			..Default::default()
+ 		};
+ 		let s = quic_settings(&t);
++		let expected_stream = (5 * MIB / 3).max(MIB);
+ 		assert_eq!(s.initial_max_data, 5 * MIB);
+-		assert_eq!(s.initial_max_stream_data_bidi_local, 5 * MIB);
+-		assert_eq!(s.initial_max_stream_data_uni, 5 * MIB);
+-		assert_eq!(s.max_connection_window, defaults.max_connection_window);
+-		assert_eq!(s.max_stream_window, defaults.max_stream_window);
++		assert_eq!(s.initial_max_stream_data_bidi_local, expected_stream);
++		assert_eq!(s.initial_max_stream_data_bidi_remote, expected_stream);
++		assert_eq!(s.initial_max_stream_data_uni, expected_stream);
++		assert_eq!(s.max_connection_window, 12 * MIB);
++		assert_eq!(s.max_stream_window, 4 * MIB);
++		assert_eq!(s.dgram_recv_max_queue_len, 2048);
++		assert_eq!(s.dgram_send_max_queue_len, 2048);
++		assert!(!s.enable_pacing);
+ 	}
+ 
+ 	#[test]
+diff --git a/crates/wind-quic/src/quinn/mod.rs b/crates/wind-quic/src/quinn/mod.rs
+index 272e105..704ea52 100644
+--- a/crates/wind-quic/src/quinn/mod.rs
++++ b/crates/wind-quic/src/quinn/mod.rs
+@@ -419,7 +419,7 @@ fn congestion_factory(t: &TransportConfig) -> Option<Arc<dyn quinn::congestion::
+ 		Default => None,
+ 		// `quinn-congestions` ships a single BBR implementation shared by both
+ 		// the bbr and bbrv2 selectors.
+-		Bbr | BbrV2 => {
++		Bbr | BbrTurbo | BbrV2 | BbrV2Turbo => {
+ 			let mut cfg = quinn_congestions::bbr::BbrConfig::default();
+ 			if let Some(w) = iw {
+ 				cfg.initial_window(w);
+diff --git a/crates/wind-tuic/src/lib.rs b/crates/wind-tuic/src/lib.rs
+index d77e417..dbc853f 100644
+--- a/crates/wind-tuic/src/lib.rs
++++ b/crates/wind-tuic/src/lib.rs
+@@ -18,7 +18,7 @@ mod wire;
+ // re-exported so config front-ends (e.g. the TUIC server) can build a
+ // [`CongestionTuning`] and per-algorithm tuning without depending on
+ // `wind-quic` directly. Available regardless of which backend feature is on.
+-pub use wind_quic::{Bbr2gcConfig, BbrBwLoReductionStrategy, CongestionTuning};
++pub use wind_quic::{Bbr1TurboConfig, Bbr2gcConfig, BbrBwLoReductionStrategy, CongestionTuning, TurboTuning};
+ 
+ #[cfg(all(feature = "server", not(verus_only)))]
+ pub mod active;
+diff --git a/crates/wind-tuic/src/quiche/inbound.rs b/crates/wind-tuic/src/quiche/inbound.rs
+index 3359932..32668df 100644
+--- a/crates/wind-tuic/src/quiche/inbound.rs
++++ b/crates/wind-tuic/src/quiche/inbound.rs
+@@ -11,7 +11,7 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+ use async_trait::async_trait;
+ use tokio::sync::watch;
+ use tokio_util::sync::CancellationToken;
+-use tracing::{Instrument as _, info};
++use tracing::{Instrument as _, info, warn};
+ use uuid::Uuid;
+ use wind_core::{InboundHooks, Router, dispatcher::Dispatcher, inbound::AbstractInbound};
+ use wind_quic::{
+@@ -150,6 +150,30 @@ impl<R: Router> AbstractInbound<R> for TuicheInbound {
+ 		{
+ 			socket.set_only_v6(!dual)?;
+ 		}
++		if self.opts.turbo.socket_recv_buffer_size > 0
++			&& let Err(e) = socket.set_recv_buffer_size(self.opts.turbo.socket_recv_buffer_size)
++		{
++			warn!(
++				requested = self.opts.turbo.socket_recv_buffer_size,
++				"failed to set UDP SO_RCVBUF: {e}"
++			);
++		}
++		if self.opts.turbo.socket_send_buffer_size > 0
++			&& let Err(e) = socket.set_send_buffer_size(self.opts.turbo.socket_send_buffer_size)
++		{
++			warn!(
++				requested = self.opts.turbo.socket_send_buffer_size,
++				"failed to set UDP SO_SNDBUF: {e}"
++			);
++		}
++		let effective_rcvbuf = socket.recv_buffer_size().ok();
++		let effective_sndbuf = socket.send_buffer_size().ok();
++		info!(
++			cc = %self.opts.congestion_control,
++			so_rcvbuf = ?effective_rcvbuf,
++			so_sndbuf = ?effective_sndbuf,
++			"wind-tuic (quiche) UDP socket configured"
++		);
+ 		socket.bind(&self.listen_addr.into())?;
+ 		socket.set_nonblocking(true)?;
+ 		let socket = tokio::net::UdpSocket::from_std(socket.into())?;
+diff --git a/crates/wind-tuic/src/quiche/utils.rs b/crates/wind-tuic/src/quiche/utils.rs
+index 50bbf6e..19d199a 100644
+--- a/crates/wind-tuic/src/quiche/utils.rs
++++ b/crates/wind-tuic/src/quiche/utils.rs
+@@ -6,7 +6,7 @@ use std::{
+ 	time::Duration,
+ };
+ 
+-use wind_quic::{CongestionTuning, QuicCongestionControl};
++use wind_quic::{CongestionTuning, QuicCongestionControl, TurboTuning};
+ 
+ /// Congestion control algorithm.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+@@ -14,25 +14,33 @@ pub enum CongestionControl {
+ 	#[default]
+ 	Cubic,
+ 	Bbr,
++	BbrTurbo,
++	Bbr2,
++	Bbr2Turbo,
+ 	Reno,
+ }
+ 
+ impl CongestionControl {
+ 	/// Return the effective algorithm name that quiche actually uses.
+-	/// \`Bbr\` resolves to `Bbr2Gcongestion` internally.
+ 	pub fn effective_name(&self) -> &'static str {
+ 		match self {
+ 			Self::Cubic => "cubic",
+-			Self::Bbr => "bbr2_gcongestion",
++			Self::Bbr => "bbr",
++			Self::BbrTurbo => "bbr_turbo",
++			Self::Bbr2 => "bbr2_gcongestion",
++			Self::Bbr2Turbo => "bbr2_turbo",
+ 			Self::Reno => "reno",
+ 		}
+ 	}
+ 
+ 	/// Parse a config string into the effective quiche algorithm name,
+-	/// matching the same mapping as the inbound's \`quiche_cc()\`.
++	/// matching the same mapping as the inbound's `quiche_cc()`.
+ 	pub fn effective_from_str(s: &str) -> &'static str {
+ 		match s.to_ascii_lowercase().as_str() {
+-			"bbr" | "bbr3" => Self::Bbr,
++			"bbr" => Self::Bbr,
++			"bbr_turbo" | "bbr1_turbo" => Self::BbrTurbo,
++			"bbr2" | "bbr2_gcongestion" | "bbr3" => Self::Bbr2,
++			"bbr2_turbo" | "bbrv2_turbo" => Self::Bbr2Turbo,
+ 			"reno" | "newreno" | "new_reno" => Self::Reno,
+ 			_ => Self::Cubic,
+ 		}
+@@ -55,10 +63,7 @@ impl From<crate::quinn::CongestionControl> for CongestionControl {
+ 			Quinn::Cubic => Self::Cubic,
+ 			Quinn::NewReno => Self::Reno,
+ 			Quinn::Bbr => Self::Bbr,
+-			Quinn::Bbr3 => {
+-				tracing::warn!(effective = Self::Bbr.effective_name(), "quiche does not support BBRv3");
+-				Self::Bbr
+-			}
++			Quinn::Bbr3 => Self::Bbr2,
+ 		}
+ 	}
+ }
+@@ -68,6 +73,9 @@ impl From<CongestionControl> for QuicCongestionControl {
+ 		match cc {
+ 			CongestionControl::Cubic => QuicCongestionControl::Cubic,
+ 			CongestionControl::Bbr => QuicCongestionControl::Bbr,
++			CongestionControl::BbrTurbo => QuicCongestionControl::BbrTurbo,
++			CongestionControl::Bbr2 => QuicCongestionControl::BbrV2,
++			CongestionControl::Bbr2Turbo => QuicCongestionControl::BbrV2Turbo,
+ 			CongestionControl::Reno => QuicCongestionControl::Reno,
+ 		}
+ 	}
+@@ -112,6 +120,12 @@ pub struct ConnectionOpts {
+ 	/// Per-algorithm congestion-control tuning (initial window, pacing,
+ 	/// HyStart++, CUBIC idle-restart-fix, custom BBR params).
+ 	pub cc: CongestionTuning,
++	/// Optional UDP receive payload size override (default: 1350).
++	pub max_recv_udp_payload_size: Option<usize>,
++	/// Optional UDP send payload size override (default: 1350).
++	pub max_send_udp_payload_size: Option<usize>,
++	/// Cross-ocean transport & driver turbo tuning.
++	pub turbo: TurboTuning,
+ 	/// UDP relay mode.
+ 	pub udp_relay_mode: UdpRelayMode,
+ 	/// Enable 0-RTT.
+@@ -131,13 +145,16 @@ impl Default for ConnectionOpts {
+ 			max_concurrent_bi_streams: 100,
+ 			max_concurrent_uni_streams: 100,
+ 			send_window: 8 * 1024 * 1024,    // 8 MB
+-			receive_window: 8 * 1024 * 1024, // 8 MB
++			receive_window: 6 * 1024 * 1024, // 6 MB (3:1 with 2 MB stream default)
+ 			init_stream_receive_window: None,
+ 			max_stream_receive_window: None,
+ 			init_conn_receive_window: None,
+ 			max_conn_receive_window: None,
+ 			congestion_control: CongestionControl::default(),
+ 			cc: CongestionTuning::default(),
++			max_recv_udp_payload_size: None,
++			max_send_udp_payload_size: None,
++			turbo: TurboTuning::default(),
+ 			udp_relay_mode: UdpRelayMode::default(),
+ 			enable_0rtt: true,
+ 			alpn: vec![b"h3".to_vec()],
+@@ -164,6 +181,9 @@ impl ConnectionOpts {
+ 			enable_0rtt: self.enable_0rtt,
+ 			alpn: self.alpn.clone(),
+ 			cc: self.cc.clone(),
++			max_recv_udp_payload_size: self.max_recv_udp_payload_size,
++			max_send_udp_payload_size: self.max_send_udp_payload_size,
++			turbo: self.turbo.clone(),
+ 			..Default::default()
+ 		}
+ 	}
+@@ -195,4 +215,35 @@ mod tests {
+ 	fn default_alpn_is_h3() {
+ 		assert_eq!(ConnectionOpts::default().to_transport().alpn, vec![b"h3".to_vec()]);
+ 	}
++
++	#[test]
++	fn congestion_control_effective_names_and_mapping() {
++		assert_eq!(CongestionControl::Bbr.effective_name(), "bbr");
++		assert_eq!(CongestionControl::BbrTurbo.effective_name(), "bbr_turbo");
++		assert_eq!(CongestionControl::Bbr2.effective_name(), "bbr2_gcongestion");
++		assert_eq!(CongestionControl::Bbr2Turbo.effective_name(), "bbr2_turbo");
++		assert_eq!(CongestionControl::Cubic.effective_name(), "cubic");
++		assert_eq!(CongestionControl::Reno.effective_name(), "reno");
++
++		assert_eq!(CongestionControl::effective_from_str("bbr"), "bbr");
++		assert_eq!(CongestionControl::effective_from_str("bbr_turbo"), "bbr_turbo");
++		assert_eq!(CongestionControl::effective_from_str("bbr2"), "bbr2_gcongestion");
++		assert_eq!(CongestionControl::effective_from_str("bbr3"), "bbr2_gcongestion");
++		assert_eq!(CongestionControl::effective_from_str("bbr2_turbo"), "bbr2_turbo");
++		assert_eq!(CongestionControl::effective_from_str("newreno"), "reno");
++
++		assert_eq!(QuicCongestionControl::from(CongestionControl::Bbr), QuicCongestionControl::Bbr);
++		assert_eq!(
++			QuicCongestionControl::from(CongestionControl::BbrTurbo),
++			QuicCongestionControl::BbrTurbo
++		);
++		assert_eq!(
++			QuicCongestionControl::from(CongestionControl::Bbr2),
++			QuicCongestionControl::BbrV2
++		);
++		assert_eq!(
++			QuicCongestionControl::from(CongestionControl::Bbr2Turbo),
++			QuicCongestionControl::BbrV2Turbo
++		);
++	}
+ }

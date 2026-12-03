@@ -1,0 +1,725 @@
+diff --git a/crates/wind-quic/src/config.rs b/crates/wind-quic/src/config.rs
+index d39f637..8fa944b 100644
+--- a/crates/wind-quic/src/config.rs
++++ b/crates/wind-quic/src/config.rs
+@@ -153,6 +153,55 @@ impl Default for Bbr1TurboConfig {
+ 	}
+ }
+ 
++/// Server-side QUIC Careful Resume tuning under `[backend.quiche.turbo.careful_resume]`.
++#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
++#[serde(default, deny_unknown_fields, rename_all = "snake_case")]
++pub struct CarefulResumeConfig {
++	/// Master switch (defaults to `false` for 100% backward compatibility).
++	pub enabled: bool,
++	/// Fraction of historical bottleneck bandwidth to jump to (0.10..=0.90).
++	pub jump_ratio: f64,
++	/// Hard cap on warm-start congestion window in bytes (default: 4 MiB).
++	pub max_jump_bytes: usize,
++	/// Lifetime of cached historical bandwidth entries in seconds (default: 30 min).
++	pub ttl_secs: u64,
++	/// Minimum sent bytes required before a connection's sample is recorded (default: 512 KiB).
++	pub min_sample_bytes: u64,
++	/// Temporarily enable pacing during the observation window and restore afterwards.
++	pub pacing_during_resume: bool,
++	/// Skip Drain and enter ProbeBW directly when observation succeeds.
++	pub skip_drain_on_success: bool,
++	/// Require current RTT <= historical min_rtt * ratio to trigger (<= 0 disables check).
++	pub rtt_match_max_ratio: f64,
++	/// Trigger Safe Retreat when packet loss occurs during observation.
++	pub retreat_on_loss: bool,
++	/// Trigger Safe Retreat if RTT exceeds baseline RTT * ratio (<= 0 disables).
++	pub retreat_rtt_ratio: f64,
++	/// Scale factor applied on Safe Retreat (0.10..=0.95).
++	pub retreat_factor: f64,
++	/// Number of packet-timed RTT rounds in the guardrail observation window.
++	pub safe_retreat_rounds: u64,
++}
++
++impl Default for CarefulResumeConfig {
++	fn default() -> Self {
++		Self {
++			enabled: false,
++			jump_ratio: 0.50,
++			max_jump_bytes: 4 * 1024 * 1024,
++			ttl_secs: 1800,
++			min_sample_bytes: 512 * 1024,
++			pacing_during_resume: true,
++			skip_drain_on_success: true,
++			rtt_match_max_ratio: 1.50,
++			retreat_on_loss: true,
++			retreat_rtt_ratio: 1.60,
++			retreat_factor: 0.50,
++			safe_retreat_rounds: 2,
++		}
++	}
++}
++
+ /// Cross-ocean transport & driver tuning knobs for the quiche backend.
+ #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+ #[serde(default, deny_unknown_fields, rename_all = "snake_case")]
+@@ -191,6 +240,8 @@ pub struct TurboTuning {
+ 	pub socket_send_buffer_size: usize,
+ 	/// Optional custom `bbr_turbo` (BBRv1) parameters.
+ 	pub bbr1: Option<Bbr1TurboConfig>,
++	/// Server-side QUIC Careful Resume tuning (default disabled).
++	pub careful_resume: CarefulResumeConfig,
+ }
+ 
+ impl Default for TurboTuning {
+@@ -213,6 +264,7 @@ impl Default for TurboTuning {
+ 			socket_recv_buffer_size: 8 * 1024 * 1024,
+ 			socket_send_buffer_size: 8 * 1024 * 1024,
+ 			bbr1: None,
++			careful_resume: CarefulResumeConfig::default(),
+ 		}
+ 	}
+ }
+diff --git a/crates/wind-quic/src/lib.rs b/crates/wind-quic/src/lib.rs
+index 0020927..4f923d7 100644
+--- a/crates/wind-quic/src/lib.rs
++++ b/crates/wind-quic/src/lib.rs
+@@ -37,8 +37,8 @@ pub mod prefixed;
+ pub mod traits;
+ 
+ pub use config::{
+-	Bbr1TurboConfig, Bbr2gcConfig, BbrBwLoReductionStrategy, CertSource, ClientTlsConfig, CongestionTuning,
+-	ServerTlsConfig, TransportConfig, TurboTuning,
++	Bbr1TurboConfig, Bbr2gcConfig, BbrBwLoReductionStrategy, CarefulResumeConfig, CertSource, ClientTlsConfig,
++	CongestionTuning, ServerTlsConfig, TransportConfig, TurboTuning,
+ };
+ pub use error::{QuicError, Result};
+ pub use prefixed::PrefixedRecv;
+diff --git a/crates/wind-quic/src/quiche/conn.rs b/crates/wind-quic/src/quiche/conn.rs
+index 0aea887..6210c81 100644
+--- a/crates/wind-quic/src/quiche/conn.rs
++++ b/crates/wind-quic/src/quiche/conn.rs
+@@ -195,4 +195,42 @@ impl QuicConnection for QuicheConnection {
+ 			shared.recv_bytes.load(Ordering::Relaxed),
+ 		))
+ 	}
++
++	fn bbr_resume_snapshot(&self) -> Option<(u64, std::time::Duration)> {
++		let shared = &self.0.shared;
++		let btlbw = shared.bbr_btlbw.load(Ordering::Relaxed);
++		let min_rtt_us = shared.bbr_min_rtt_us.load(Ordering::Relaxed);
++		if btlbw > 0 && min_rtt_us > 0 {
++			Some((btlbw, std::time::Duration::from_micros(min_rtt_us)))
++		} else {
++			None
++		}
++	}
++
++	fn apply_careful_resume(
++		&self,
++		saved_btlbw: u64,
++		saved_min_rtt: std::time::Duration,
++		cfg: &crate::config::CarefulResumeConfig,
++	) {
++		if !cfg.enabled || saved_btlbw == 0 || saved_min_rtt.is_zero() {
++			return;
++		}
++		let params = tokio_quiche::quiche::CarefulResumeParams {
++			jump_ratio: cfg.jump_ratio.clamp(0.10, 0.90),
++			max_jump_bytes: cfg.max_jump_bytes,
++			pacing_during_resume: cfg.pacing_during_resume,
++			skip_drain_on_success: cfg.skip_drain_on_success,
++			rtt_match_max_ratio: cfg.rtt_match_max_ratio,
++			retreat_on_loss: cfg.retreat_on_loss,
++			retreat_rtt_ratio: cfg.retreat_rtt_ratio,
++			retreat_factor: cfg.retreat_factor.clamp(0.10, 0.95),
++			safe_retreat_rounds: cfg.safe_retreat_rounds,
++		};
++		let _ = self.0.cmd_tx.send(DriverCommand::ApplyCarefulResume {
++			saved_btlbw,
++			saved_min_rtt,
++			params,
++		});
++	}
+ }
+diff --git a/crates/wind-quic/src/quiche/driver.rs b/crates/wind-quic/src/quiche/driver.rs
+index cc45f90..24bd7a3 100644
+--- a/crates/wind-quic/src/quiche/driver.rs
++++ b/crates/wind-quic/src/quiche/driver.rs
+@@ -123,6 +123,12 @@ pub(crate) enum DriverCommand {
+ 	/// event happened to wake the worker — e.g. on a pure-upload stream with
+ 	/// no reverse traffic.
+ 	FlushInbound(u64),
++	/// Attempt QUIC Careful Resume warm-start on the live quiche connection.
++	ApplyCarefulResume {
++		saved_btlbw: u64,
++		saved_min_rtt: std::time::Duration,
++		params: quiche::CarefulResumeParams,
++	},
+ }
+ 
+ /// State shared between a driver and its handle(s).
+@@ -139,6 +145,12 @@ pub(crate) struct Shared {
+ 	/// Cumulative wire bytes received from the peer (client→server = upload).
+ 	/// See [`sent_bytes`](Self::sent_bytes).
+ 	pub recv_bytes: AtomicU64,
++	/// Latest valid BBR bottleneck bandwidth estimate (bytes/sec) cached for
++	/// Careful Resume sampling (0 = unavailable).
++	pub bbr_btlbw: AtomicU64,
++	/// Latest valid BBR minimum RTT in microseconds cached for Careful Resume
++	/// sampling (0 = unavailable).
++	pub bbr_min_rtt_us: AtomicU64,
+ 	/// BoringSSL `SSL_early_data_reason` captured once the handshake completes
+ 	/// (0 = not sent, 1 = rejected, 2 = accepted, ...). See
+ 	/// [`quiche::Connection::early_data_reason`].
+@@ -376,6 +388,7 @@ pub(crate) struct BridgeDriver {
+ 	pending_sessions: VecDeque<oneshot::Sender<Option<Vec<u8>>>>,
+ 	pending_shutdowns: VecDeque<(u64, bool, u64)>,
+ 	pending_close: Option<(u32, Vec<u8>)>,
++	pending_careful_resume: Option<(u64, std::time::Duration, quiche::CarefulResumeParams)>,
+ 
+ 	shared: Arc<Shared>,
+ }
+@@ -404,6 +417,8 @@ impl BridgeDriver {
+ 			closed: CancellationToken::new(),
+ 			sent_bytes: AtomicU64::new(0),
+ 			recv_bytes: AtomicU64::new(0),
++			bbr_btlbw: AtomicU64::new(0),
++			bbr_min_rtt_us: AtomicU64::new(0),
+ 			early_data_reason: AtomicU32::new(0),
+ 			dropped_in_datagrams: AtomicU64::new(0),
+ 		});
+@@ -440,6 +455,7 @@ impl BridgeDriver {
+ 			pending_sessions: VecDeque::new(),
+ 			pending_shutdowns: VecDeque::new(),
+ 			pending_close: None,
++			pending_careful_resume: None,
+ 			shared,
+ 		};
+ 		(driver, est_rx)
+@@ -837,6 +853,23 @@ impl BridgeDriver {
+ 			} => self.pending_exports.push_back((out_len, label, context, reply)),
+ 			DriverCommand::StreamShutdown { sid, write, code } => self.pending_shutdowns.push_back((sid, write, code)),
+ 			DriverCommand::Close { code, reason } => self.pending_close = Some((code, reason)),
++			DriverCommand::ApplyCarefulResume {
++				saved_btlbw,
++				saved_min_rtt,
++				params,
++			} => {
++				self.pending_careful_resume = Some((saved_btlbw, saved_min_rtt, params));
++			}
++		}
++	}
++
++	fn refresh_resume_snapshot(&self, qconn: &QuicheConnection) {
++		if let Some((btlbw, min_rtt)) = qconn.bbr_resume_snapshot() {
++			let rtt_us = min_rtt.as_micros().min(u64::MAX as u128) as u64;
++			if btlbw > 0 && rtt_us > 0 {
++				self.shared.bbr_btlbw.store(btlbw, Ordering::Relaxed);
++				self.shared.bbr_min_rtt_us.store(rtt_us, Ordering::Relaxed);
++			}
+ 		}
+ 	}
+ }
+@@ -1040,6 +1073,19 @@ impl ApplicationOverQuic for BridgeDriver {
+ 		let stats = qconn.stats();
+ 		self.shared.sent_bytes.store(stats.sent_bytes, Ordering::Relaxed);
+ 		self.shared.recv_bytes.store(stats.recv_bytes, Ordering::Relaxed);
++		self.refresh_resume_snapshot(qconn);
++
++		if let Some((saved_btlbw, saved_min_rtt, params)) = self.pending_careful_resume.take() {
++			let applied = qconn.apply_careful_resume(saved_btlbw, saved_min_rtt, params);
++			debug!(
++				parent: &self.span,
++				applied,
++				saved_btlbw,
++				saved_min_rtt_ms = saved_min_rtt.as_millis() as u64,
++				jump_ratio = params.jump_ratio,
++				"QUIC Careful Resume evaluated"
++			);
++		}
+ 
+ 		while let Some(op) = self.pending_opens.pop_front() {
+ 			match op {
+@@ -1113,6 +1159,7 @@ impl ApplicationOverQuic for BridgeDriver {
+ 		let stats = qconn.stats();
+ 		self.shared.sent_bytes.store(stats.sent_bytes, Ordering::Relaxed);
+ 		self.shared.recv_bytes.store(stats.recv_bytes, Ordering::Relaxed);
++		self.refresh_resume_snapshot(qconn);
+ 		self.shared.closed.cancel();
+ 	}
+ }
+diff --git a/crates/wind-quic/src/traits.rs b/crates/wind-quic/src/traits.rs
+index 6e03567..6487d87 100644
+--- a/crates/wind-quic/src/traits.rs
++++ b/crates/wind-quic/src/traits.rs
+@@ -126,4 +126,20 @@ pub trait QuicConnection: Clone + Send + Sync + 'static {
+ 	fn byte_stats(&self) -> impl Future<Output = Option<(u64, u64)>> + Send {
+ 		async { None }
+ 	}
++
++	/// Latest BBR `(btlbw_bytes_per_sec, min_rtt)` snapshot exported by the
++	/// underlying QUIC transport for Careful Resume caching, if supported.
++	fn bbr_resume_snapshot(&self) -> Option<(u64, std::time::Duration)> {
++		None
++	}
++
++	/// Attempt to warm-start this connection via QUIC Careful Resume using a
++	/// previously observed `(btlbw_bytes_per_sec, min_rtt)` sample.
++	fn apply_careful_resume(
++		&self,
++		_saved_btlbw: u64,
++		_saved_min_rtt: std::time::Duration,
++		_cfg: &crate::config::CarefulResumeConfig,
++	) {
++	}
+ }
+diff --git a/crates/wind-tuic/src/lib.rs b/crates/wind-tuic/src/lib.rs
+index dbc853f..1157ff9 100644
+--- a/crates/wind-tuic/src/lib.rs
++++ b/crates/wind-tuic/src/lib.rs
+@@ -18,7 +18,9 @@ mod wire;
+ // re-exported so config front-ends (e.g. the TUIC server) can build a
+ // [`CongestionTuning`] and per-algorithm tuning without depending on
+ // `wind-quic` directly. Available regardless of which backend feature is on.
+-pub use wind_quic::{Bbr1TurboConfig, Bbr2gcConfig, BbrBwLoReductionStrategy, CongestionTuning, TurboTuning};
++pub use wind_quic::{
++	Bbr1TurboConfig, Bbr2gcConfig, BbrBwLoReductionStrategy, CarefulResumeConfig, CongestionTuning, TurboTuning,
++};
+ 
+ #[cfg(all(feature = "server", not(verus_only)))]
+ pub mod active;
+diff --git a/crates/wind-tuic/src/quiche/inbound.rs b/crates/wind-tuic/src/quiche/inbound.rs
+index 32668df..2f1fb38 100644
+--- a/crates/wind-tuic/src/quiche/inbound.rs
++++ b/crates/wind-tuic/src/quiche/inbound.rs
+@@ -183,6 +183,21 @@ impl<R: Router> AbstractInbound<R> for TuicheInbound {
+ 		}
+ 
+ 		let users = Arc::new(self.users.clone());
++		let careful_resume_cache = if self.opts.turbo.careful_resume.enabled {
++			info!(
++				jump_ratio = self.opts.turbo.careful_resume.jump_ratio,
++				max_jump_bytes = self.opts.turbo.careful_resume.max_jump_bytes,
++				ttl_secs = self.opts.turbo.careful_resume.ttl_secs,
++				min_sample_bytes = self.opts.turbo.careful_resume.min_sample_bytes,
++				"QUIC Careful Resume enabled on wind-tuic (quiche) inbound"
++			);
++			Some((
++				self.opts.turbo.careful_resume,
++				Arc::new(crate::server::careful_resume::CarefulResumeCache::default()),
++			))
++		} else {
++			None
++		};
+ 		// Root of every per-connection token: cancelling `self.cancel` (e.g.
+ 		// from a ctrl-c handler via `TuicheInboundBuilder::cancel_token`)
+ 		// stops the accept loop *and* winds down every spawned connection
+@@ -225,8 +240,9 @@ impl<R: Router> AbstractInbound<R> for TuicheInbound {
+ 			let masquerade = self.masquerade.clone();
+ 			let hooks = self.hooks.clone();
+ 			let active = self.active.clone();
++			let careful_resume = careful_resume_cache.clone();
+ 			conn_tasks.spawn(
+-				crate::server::serve_connection_with_gc(
++				crate::server::serve_connection_with_options(
+ 					conn,
+ 					remote,
+ 					users,
+@@ -238,6 +254,7 @@ impl<R: Router> AbstractInbound<R> for TuicheInbound {
+ 					active,
+ 					self.inbound_tag.clone(),
+ 					self.fragment_gc,
++					careful_resume,
+ 				)
+ 				.instrument(span),
+ 			);
+diff --git a/crates/wind-tuic/src/server/careful_resume.rs b/crates/wind-tuic/src/server/careful_resume.rs
+new file mode 100644
+index 0000000..7974f12
+--- /dev/null
++++ b/crates/wind-tuic/src/server/careful_resume.rs
+@@ -0,0 +1,254 @@
++//! Server-side historical bandwidth cache for QUIC Careful Resume.
++//!
++//! Entries are strictly scoped to `(User UUID, ClientSubnet)` where IPv6
++//! addresses are normalized to their `/64` prefix and IPv4 (including
++//! IPv4-mapped IPv6) addresses are kept as exact `/32` keys. No bandwidth
++//! history is ever shared across different user UUIDs.
++
++use std::{
++	collections::HashMap,
++	net::{IpAddr, Ipv4Addr},
++	sync::Mutex,
++	time::{Duration, Instant},
++};
++
++use uuid::Uuid;
++
++/// Hard upper bound on cached `(User UUID, ClientSubnet)` entries.
++pub const MAX_CAREFUL_RESUME_ENTRIES: usize = 1024;
++
++/// Client network key: `/32` for IPv4 (and IPv4-mapped IPv6), `/64` for IPv6.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub enum ClientSubnet {
++	V4(Ipv4Addr),
++	V6Prefix(u64),
++}
++
++impl ClientSubnet {
++	/// Normalize an IP address into its Careful Resume subnet key.
++	pub fn from_ip(ip: IpAddr) -> Self {
++		match ip {
++			IpAddr::V4(v4) => Self::V4(v4),
++			IpAddr::V6(v6) => {
++				if let Some(v4) = v6.to_ipv4_mapped() {
++					Self::V4(v4)
++				} else {
++					let octets = v6.octets();
++					let prefix = u64::from_be_bytes([
++						octets[0], octets[1], octets[2], octets[3], octets[4], octets[5], octets[6], octets[7],
++					]);
++					Self::V6Prefix(prefix)
++				}
++			}
++		}
++	}
++}
++
++/// Strict per-user, per-subnet cache key (never shared across users).
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub struct ResumeKey {
++	pub uuid: Uuid,
++	pub subnet: ClientSubnet,
++}
++
++impl ResumeKey {
++	pub fn new(uuid: Uuid, ip: IpAddr) -> Self {
++		Self {
++			uuid,
++			subnet: ClientSubnet::from_ip(ip),
++		}
++	}
++}
++
++/// Cached historical bottleneck bandwidth & minimum RTT observation.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct ResumeEntry {
++	pub btlbw: u64,
++	pub min_rtt: Duration,
++	pub updated_at: Instant,
++}
++
++/// Thread-safe bounded cache of historical BBR samples for Careful Resume.
++pub struct CarefulResumeCache {
++	entries: Mutex<HashMap<ResumeKey, ResumeEntry>>,
++	max_entries: usize,
++}
++
++impl Default for CarefulResumeCache {
++	fn default() -> Self {
++		Self::new(MAX_CAREFUL_RESUME_ENTRIES)
++	}
++}
++
++impl CarefulResumeCache {
++	/// Create a new cache bounded to `max_entries` (at least 1).
++	pub fn new(max_entries: usize) -> Self {
++		Self {
++			entries: Mutex::new(HashMap::new()),
++			max_entries: max_entries.max(1),
++		}
++	}
++
++	/// Lookup a cached entry if present and within `ttl`.
++	/// Expired entries are lazily removed on lookup.
++	pub fn get(&self, key: &ResumeKey, ttl: Duration) -> Option<ResumeEntry> {
++		self.get_at(key, ttl, Instant::now())
++	}
++
++	pub(crate) fn get_at(&self, key: &ResumeKey, ttl: Duration, now: Instant) -> Option<ResumeEntry> {
++		if ttl.is_zero() {
++			return None;
++		}
++		let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
++		let entry = *map.get(key)?;
++		if now.saturating_duration_since(entry.updated_at) > ttl {
++			map.remove(key);
++			return None;
++		}
++		Some(entry)
++	}
++
++	/// Record a valid `(btlbw, min_rtt)` observation for `key`.
++	/// When full, purges expired entries first, then evicts the oldest entry.
++	pub fn record(&self, key: ResumeKey, btlbw: u64, min_rtt: Duration, ttl: Duration) {
++		self.record_at(key, btlbw, min_rtt, ttl, Instant::now());
++	}
++
++	pub(crate) fn record_at(&self, key: ResumeKey, btlbw: u64, min_rtt: Duration, ttl: Duration, now: Instant) {
++		if btlbw == 0 || min_rtt.is_zero() || ttl.is_zero() {
++			return;
++		}
++		let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
++		if !map.contains_key(&key) && map.len() >= self.max_entries {
++			map.retain(|_, v| now.saturating_duration_since(v.updated_at) <= ttl);
++			if map.len() >= self.max_entries
++				&& let Some(oldest_key) = map
++					.iter()
++					.min_by_key(|(_, v)| v.updated_at)
++					.map(|(k, _)| *k)
++			{
++				map.remove(&oldest_key);
++			}
++		}
++		map.insert(
++			key,
++			ResumeEntry {
++				btlbw,
++				min_rtt,
++				updated_at: now,
++			},
++		);
++	}
++
++	#[cfg(test)]
++	pub(crate) fn len(&self) -> usize {
++		self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
++	}
++}
++
++#[cfg(test)]
++mod tests {
++	use super::*;
++
++	#[test]
++	fn subnet_normalization_ipv6_64_and_ipv4_32_and_mapped() {
++		let v6_a: IpAddr = "2001:db8:abcd:0012::1".parse().unwrap();
++		let v6_b: IpAddr = "2001:db8:abcd:0012:ffff:ffff:ffff:9999".parse().unwrap();
++		let v6_other: IpAddr = "2001:db8:abcd:0013::1".parse().unwrap();
++
++		assert_eq!(ClientSubnet::from_ip(v6_a), ClientSubnet::from_ip(v6_b));
++		assert_ne!(ClientSubnet::from_ip(v6_a), ClientSubnet::from_ip(v6_other));
++
++		let v4_a: IpAddr = "198.51.100.10".parse().unwrap();
++		let v4_b: IpAddr = "198.51.100.11".parse().unwrap();
++		let v4_mapped: IpAddr = "::ffff:198.51.100.10".parse().unwrap();
++
++		assert_eq!(ClientSubnet::from_ip(v4_a), ClientSubnet::from_ip(v4_mapped));
++		assert_ne!(ClientSubnet::from_ip(v4_a), ClientSubnet::from_ip(v4_b));
++	}
++
++	#[test]
++	fn strict_isolation_across_users_and_subnets() {
++		let cache = CarefulResumeCache::default();
++		let ttl = Duration::from_secs(1800);
++		let now = Instant::now();
++
++		let user_a = Uuid::from_u128(1);
++		let user_b = Uuid::from_u128(2);
++		let ip_v6_1: IpAddr = "2001:db8:1:2::10".parse().unwrap();
++		let ip_v6_2: IpAddr = "2001:db8:1:2::99".parse().unwrap();
++		let ip_v4_1: IpAddr = "203.0.113.7".parse().unwrap();
++		let ip_v4_2: IpAddr = "203.0.113.8".parse().unwrap();
++
++		cache.record_at(
++			ResumeKey::new(user_a, ip_v6_1),
++			25_000_000,
++			Duration::from_millis(180),
++			ttl,
++			now,
++		);
++		cache.record_at(
++			ResumeKey::new(user_a, ip_v4_1),
++			15_000_000,
++			Duration::from_millis(210),
++			ttl,
++			now,
++		);
++
++		// Same user, same IPv6 /64 -> hit.
++		let hit_v6 = cache.get_at(&ResumeKey::new(user_a, ip_v6_2), ttl, now).unwrap();
++		assert_eq!(hit_v6.btlbw, 25_000_000);
++		assert_eq!(hit_v6.min_rtt, Duration::from_millis(180));
++
++		// Different user on the exact same IPv6 /64 -> strict miss (no cross-user sharing).
++		assert!(cache.get_at(&ResumeKey::new(user_b, ip_v6_1), ttl, now).is_none());
++		assert!(cache.get_at(&ResumeKey::new(user_b, ip_v6_2), ttl, now).is_none());
++
++		// Different user on the exact same IPv4 /32 -> strict miss.
++		assert!(cache.get_at(&ResumeKey::new(user_b, ip_v4_1), ttl, now).is_none());
++
++		// Same user on a different IPv4 /32 -> strict miss.
++		assert!(cache.get_at(&ResumeKey::new(user_a, ip_v4_2), ttl, now).is_none());
++	}
++
++	#[test]
++	fn ttl_expiration_and_bounded_eviction() {
++		let cache = CarefulResumeCache::new(2);
++		let ttl = Duration::from_secs(60);
++		let t0 = Instant::now();
++
++		let u1 = Uuid::from_u128(10);
++		let u2 = Uuid::from_u128(20);
++		let u3 = Uuid::from_u128(30);
++		let ip: IpAddr = "198.51.100.1".parse().unwrap();
++
++		cache.record_at(ResumeKey::new(u1, ip), 10_000_000, Duration::from_millis(100), ttl, t0);
++		cache.record_at(
++			ResumeKey::new(u2, ip),
++			20_000_000,
++			Duration::from_millis(110),
++			ttl,
++			t0 + Duration::from_secs(10),
++		);
++		assert_eq!(cache.len(), 2);
++
++		// At capacity (2), inserting u3 evicts the oldest entry (u1).
++		cache.record_at(
++			ResumeKey::new(u3, ip),
++			30_000_000,
++			Duration::from_millis(120),
++			ttl,
++			t0 + Duration::from_secs(20),
++		);
++		assert_eq!(cache.len(), 2);
++		assert!(cache.get_at(&ResumeKey::new(u1, ip), ttl, t0 + Duration::from_secs(20)).is_none());
++		assert!(cache.get_at(&ResumeKey::new(u2, ip), ttl, t0 + Duration::from_secs(20)).is_some());
++		assert!(cache.get_at(&ResumeKey::new(u3, ip), ttl, t0 + Duration::from_secs(20)).is_some());
++
++		// After TTL expires, get returns None and cleans up the entry.
++		let after_ttl = t0 + Duration::from_secs(85);
++		assert!(cache.get_at(&ResumeKey::new(u2, ip), ttl, after_ttl).is_none());
++		assert!(cache.get_at(&ResumeKey::new(u3, ip), ttl, after_ttl).is_none());
++		assert_eq!(cache.len(), 0);
++	}
++}
+diff --git a/crates/wind-tuic/src/server/mod.rs b/crates/wind-tuic/src/server/mod.rs
+index b978d44..1f502bb 100644
+--- a/crates/wind-tuic/src/server/mod.rs
++++ b/crates/wind-tuic/src/server/mod.rs
+@@ -11,6 +11,8 @@
+ //! (the reference behavior) and the replacement for the bespoke `wind-tuiche`
+ //! driver.
+ 
++pub mod careful_resume;
++
+ use std::{
+ 	collections::HashMap,
+ 	future::Future,
+@@ -218,6 +220,10 @@ struct InboundCtx<C: QuicConnection> {
+ 	last_malformed_warn_ms: AtomicU64,
+ 	/// Connection creation timestamp for monotonic log rate-limiting.
+ 	created_at: Instant,
++	/// Optional QUIC Careful Resume config + per-inbound historical cache.
++	careful_resume: Option<(wind_quic::CarefulResumeConfig, Arc<careful_resume::CarefulResumeCache>)>,
++	/// Authenticated user's UUID (populated on auth for Careful Resume keying).
++	authed_uuid: std::sync::Mutex<Option<Uuid>>,
+ }
+ 
+ impl<C: QuicConnection> InboundCtx<C> {
+@@ -570,6 +576,43 @@ pub async fn serve_connection_with_gc<C, CB>(
+ ) where
+ 	C: QuicConnection,
+ 	CB: InboundCallback + Clone,
++{
++	serve_connection_with_options(
++		conn,
++		remote_addr,
++		users,
++		auth_timeout,
++		callback,
++		cancel,
++		masq,
++		hooks,
++		active,
++		inbound_tag,
++		fragment_gc,
++		None,
++	)
++	.await;
++}
++
++/// Serve a TUIC connection with explicit fragment reassembly timing and
++/// optional QUIC Careful Resume state.
++#[allow(clippy::too_many_arguments)]
++pub async fn serve_connection_with_options<C, CB>(
++	conn: C,
++	remote_addr: SocketAddr,
++	users: Arc<HashMap<Uuid, String>>,
++	auth_timeout: Duration,
++	callback: CB,
++	cancel: CancellationToken,
++	masq: Option<MasqueradeConfig>,
++	hooks: InboundHooks,
++	active: Option<ActiveConnections>,
++	inbound_tag: Arc<str>,
++	fragment_gc: FragmentGc,
++	careful_resume: Option<(wind_quic::CarefulResumeConfig, Arc<careful_resume::CarefulResumeCache>)>,
++) where
++	C: QuicConnection,
++	CB: InboundCallback + Clone,
+ {
+ 	if fragment_gc.validate().is_err() {
+ 		conn.close(0, b"invalid GC configuration");
+@@ -631,6 +674,8 @@ pub async fn serve_connection_with_gc<C, CB>(
+ 		malformed_stream_count: AtomicU64::new(0),
+ 		last_malformed_warn_ms: AtomicU64::new(0),
+ 		created_at: Instant::now(),
++		careful_resume,
++		authed_uuid: std::sync::Mutex::new(None),
+ 	});
+ 
+ 	// Per-connection HTTP/3 masquerade router: a parked `run_masquerade` task
+@@ -803,6 +848,22 @@ pub async fn serve_connection_with_gc<C, CB>(
+ 
+ 	connection.finish_authentication();
+ 
++	// Record historical BBR bandwidth sample for QUIC Careful Resume if this
++	// connection was authenticated and transferred enough bytes.
++	if let Some((cfg, cache)) = &connection.careful_resume
++		&& cfg.enabled
++	{
++		let authed_uuid = *connection.authed_uuid.lock().unwrap_or_else(|e| e.into_inner());
++		if let Some(uuid) = authed_uuid
++			&& let Some((sent_bytes, _)) = connection.conn.byte_stats().await
++			&& sent_bytes >= cfg.min_sample_bytes
++			&& let Some((btlbw, min_rtt)) = connection.conn.bbr_resume_snapshot()
++		{
++			let key = careful_resume::ResumeKey::new(uuid, connection.conn_info.remote_addr.ip());
++			cache.record(key, btlbw, min_rtt, Duration::from_secs(cfg.ttl_secs));
++		}
++	}
++
+ 	// Connection lifecycle: notify the disconnect hook (user is `None` if the
+ 	// connection never authenticated).
+ 	if let Some(ch) = &connection.hooks.connection {
+@@ -1136,6 +1197,15 @@ async fn handle_auth<C: QuicConnection>(connection: &InboundCtx<C>, uuid: Uuid,
+ 	}
+ 
+ 	if connection.publish_identity(user.clone()) {
++		*connection.authed_uuid.lock().unwrap_or_else(|e| e.into_inner()) = Some(uuid);
++		if let Some((cfg, cache)) = &connection.careful_resume
++			&& cfg.enabled
++		{
++			let key = careful_resume::ResumeKey::new(uuid, connection.conn_info.remote_addr.ip());
++			if let Some(entry) = cache.get(&key, Duration::from_secs(cfg.ttl_secs)) {
++				connection.conn.apply_careful_resume(entry.btlbw, entry.min_rtt, cfg);
++			}
++		}
+ 		connection.conn_span.record("user", tracing::field::display(&user));
+ 		info!(uuid = %uuid, "authenticated");
+ 	}
+@@ -1686,6 +1756,8 @@ pub(super) mod tests {
+ 			malformed_stream_count: AtomicU64::new(0),
+ 			last_malformed_warn_ms: AtomicU64::new(0),
+ 			created_at: Instant::now(),
++			careful_resume: None,
++			authed_uuid: std::sync::Mutex::new(None),
+ 		});
+ 
+ 		let stream = get_or_create_session(&ctx, 7, &cb).await.unwrap();
+@@ -2163,6 +2235,8 @@ pub(super) mod tests {
+ 			malformed_stream_count: AtomicU64::new(0),
+ 			last_malformed_warn_ms: AtomicU64::new(0),
+ 			created_at: Instant::now(),
++			careful_resume: None,
++			authed_uuid: std::sync::Mutex::new(None),
+ 		}
+ 	}
+ 

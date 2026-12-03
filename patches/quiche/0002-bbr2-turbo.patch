@@ -1,0 +1,854 @@
+diff --git a/quiche/src/recovery/gcongestion/bbr2.rs b/quiche/src/recovery/gcongestion/bbr2.rs
+index 5fc75ba..ce3dfe7 100644
+--- a/quiche/src/recovery/gcongestion/bbr2.rs
++++ b/quiche/src/recovery/gcongestion/bbr2.rs
+@@ -216,6 +216,24 @@ struct Params {
+ 
+     /// Selects the RTT jump detector implementation.
+     rtt_jump_detector: BbrRttJumpDetector,
++
++    /// Floor for `inflight_hi` as a ratio of `bdp0` (0.0 disables floor).
++    inflight_hi_floor_bdp_ratio: f32,
++
++    /// Shift offset added to `probe_up_rounds` in `raise_inflight_high_slope`.
++    probe_up_initial_step_shift: u32,
++
++    /// Active cycle slots in `MaxBandwidthFilter` (clamped 2..=4).
++    max_bandwidth_filter_cycles: usize,
++
++    /// Exempt mild losses (<= 0.5 * loss_threshold) in `adapt_lower_bounds`.
++    micro_loss_lower_bound_exempt: bool,
++
++    /// Require 2 consecutive high-loss cycles before treating `ProbeUp` as risky.
++    weaken_is_risky: bool,
++
++    /// Optional soft upper bound on `cwnd` in bytes (0 = unlimited).
++    max_cwnd_bytes: usize,
+ }
+ 
+ impl Params {
+@@ -254,6 +272,22 @@ impl Params {
+         apply_override!(probe_rtt_cwnd_gain);
+         apply_override!(max_probe_up_queue_rounds);
+         apply_override!(loss_threshold);
++        apply_override!(beta);
++        apply_override!(probe_bw_full_loss_count);
++        apply_override!(probe_bw_probe_max_rounds);
++        apply_override!(inflight_hi_headroom);
++        apply_override!(inflight_hi_floor_bdp_ratio);
++        apply_override!(probe_up_initial_step_shift);
++        apply_override!(add_ack_height_to_queueing_threshold);
++        apply_override!(probe_up_ignore_inflight_hi);
++        apply_override!(micro_loss_lower_bound_exempt);
++        apply_override!(max_cwnd_bytes);
++        if let Some(ms) = custom_bbr_settings.probe_bw_probe_base_duration_ms {
++            self.probe_bw_probe_base_duration = Duration::from_millis(ms);
++        }
++        if let Some(cycles) = custom_bbr_settings.max_bandwidth_filter_cycles {
++            self.max_bandwidth_filter_cycles = cycles.clamp(2, 4);
++        }
+         apply_override!(use_bytes_delivered_for_inflight_hi);
+         apply_override!(decrease_startup_pacing_at_end_of_round);
+         apply_override!(ignore_app_limited_for_no_bandwidth_growth);
+@@ -368,6 +402,39 @@ const DEFAULT_PARAMS: Params = Params {
+     time_sent_set_to_now: true,
+ 
+     rtt_jump_detector: BbrRttJumpDetector::Disabled,
++
++    inflight_hi_floor_bdp_ratio: 0.0,
++
++    probe_up_initial_step_shift: 0,
++
++    max_bandwidth_filter_cycles: 2,
++
++    micro_loss_lower_bound_exempt: false,
++
++    weaken_is_risky: false,
++
++    max_cwnd_bytes: 0,
++};
++
++const TURBO_PARAMS: Params = Params {
++    startup_full_loss_count: 16,
++    enable_reno_coexistence: false,
++    probe_bw_probe_base_duration: Duration::from_millis(800),
++    probe_bw_full_loss_count: 4,
++    probe_bw_cwnd_gain: 2.25,
++    probe_bw_up_cwnd_gain: 2.5,
++    max_probe_up_queue_rounds: 0,
++    inflight_hi_headroom: 0.05,
++    loss_threshold: 0.08,
++    beta: 0.15,
++    add_ack_height_to_queueing_threshold: true,
++    decrease_startup_pacing_at_end_of_round: false,
++    inflight_hi_floor_bdp_ratio: 1.0,
++    probe_up_initial_step_shift: 3,
++    max_bandwidth_filter_cycles: 4,
++    micro_loss_lower_bound_exempt: true,
++    weaken_is_risky: true,
++    ..DEFAULT_PARAMS
+ };
+ 
+ #[derive(Debug, PartialEq)]
+@@ -458,6 +525,8 @@ pub(crate) struct BBRv2 {
+     last_sample_is_app_limited: bool,
+     has_non_app_limited_sample: bool,
+     last_quiescence_start: Option<Instant>,
++    is_turbo: bool,
++    in_recovery: bool,
+     params: Params,
+ }
+ 
+@@ -522,31 +591,66 @@ impl BBRv2 {
+         initial_congestion_window: usize, max_congestion_window: usize,
+         max_segment_size: usize, smoothed_rtt: Duration,
+         custom_bbr_params: Option<&BbrParams>,
++    ) -> Self {
++        Self::new_with_mode(
++            initial_congestion_window,
++            max_congestion_window,
++            max_segment_size,
++            smoothed_rtt,
++            custom_bbr_params,
++            false,
++            0,
++        )
++    }
++
++    pub fn new_with_mode(
++        initial_congestion_window: usize, max_congestion_window: usize,
++        max_segment_size: usize, smoothed_rtt: Duration,
++        custom_bbr_params: Option<&BbrParams>, turbo: bool,
++        max_cwnd_bytes: usize,
+     ) -> Self {
+         let cwnd = initial_congestion_window * max_segment_size;
+ 
++        let base = if turbo { TURBO_PARAMS } else { DEFAULT_PARAMS };
+         let params = if let Some(custom_bbr_settings) = custom_bbr_params {
+-            DEFAULT_PARAMS.with_overrides(custom_bbr_settings)
++            base.with_overrides(custom_bbr_settings)
+         } else {
+-            DEFAULT_PARAMS
++            base
+         };
+ 
+         let min_cwnd =
+             params.min_cwnd_packets.unwrap_or(initial_congestion_window) *
+                 max_segment_size;
+ 
++        let effective_max_cwnd = if params.max_cwnd_bytes > 0 {
++            params.max_cwnd_bytes
++        } else {
++            max_cwnd_bytes
++        };
++        let mut max_cwnd = max_congestion_window * max_segment_size;
++        if effective_max_cwnd > 0 {
++            max_cwnd = max_cwnd.min(effective_max_cwnd.max(min_cwnd));
++        }
++
+         BBRv2 {
+-            mode: Mode::startup(BBRv2NetworkModel::new(&params, smoothed_rtt)),
++            mode: Mode::startup(BBRv2NetworkModel::new_with_mss(
++                &params,
++                smoothed_rtt,
++                max_segment_size,
++                cwnd,
++            )),
+             cwnd,
+             pacing_rate: initial_pacing_rate(cwnd, smoothed_rtt, &params),
+             cwnd_limits: Limits {
+                 lo: min_cwnd,
+-                hi: max_congestion_window * max_segment_size,
++                hi: max_cwnd,
+             },
+-            initial_cwnd: initial_congestion_window * max_segment_size,
++            initial_cwnd: cwnd,
+             last_sample_is_app_limited: false,
+             has_non_app_limited_sample: false,
+             last_quiescence_start: None,
++            is_turbo: turbo,
++            in_recovery: false,
+             mss: max_segment_size,
+             params,
+         }
+@@ -749,6 +853,12 @@ impl CongestionControl for BBRv2 {
+ 
+         self.update_congestion_window(congestion_event.bytes_acked);
+ 
++        if congestion_event.bytes_lost > 0 {
++            self.in_recovery = true;
++        } else if congestion_event.end_of_round_trip {
++            self.in_recovery = false;
++        }
++
+         let network_model = self.mode.network_model_mut();
+         network_model
+             .on_congestion_event_finish(least_unacked, &congestion_event);
+@@ -760,6 +870,7 @@ impl CongestionControl for BBRv2 {
+         if congestion_event.bytes_in_flight == 0 &&
+             self.params.avoid_unnecessary_probe_rtt
+         {
++            self.in_recovery = false;
+             self.on_enter_quiescence(event_time);
+         }
+     }
+@@ -774,8 +885,11 @@ impl CongestionControl for BBRv2 {
+     fn on_connection_migration(&mut self) {}
+ 
+     fn is_in_recovery(&self) -> bool {
+-        // TODO(vlad): is this true?
+-        self.last_quiescence_start.is_none()
++        if self.is_turbo {
++            self.in_recovery
++        } else {
++            self.last_quiescence_start.is_none()
++        }
+     }
+ 
+     fn is_cwnd_limited(&self, bytes_in_flight: usize) -> bool {
+@@ -811,6 +925,7 @@ impl CongestionControl for BBRv2 {
+                 self.pacing_rate * (new_mss as f64 / self.mss as f64);
+         }
+         self.mss = new_mss;
++        self.mode.network_model_mut().set_mss(new_mss);
+     }
+ 
+     fn on_app_limited(&mut self, bytes_in_flight: usize) {
+@@ -911,4 +1026,235 @@ mod tests {
+         // The initial cwnd itself is not affected.
+         assert_eq!(bbr2.cwnd, INIT_WINDOW_PACKETS * INIT_PACKET_SIZE);
+     }
++
++    #[test]
++    fn is_in_recovery_tracks_loss_and_clears_after_clean_round() {
++        let mss = 1350;
++        let rtt = Duration::from_millis(100);
++        let mut bbr2 = BBRv2::new_with_mode(10, 10_000, mss, rtt, None, true, 0);
++        let rtt_stats = RttStats::new(rtt, Duration::from_millis(10));
++        let mut stats = RecoveryStats::default();
++        let t0 = Instant::now();
++
++        // Initially NOT in recovery (fixing upstream always-true bug).
++        assert!(!bbr2.is_in_recovery());
++
++        bbr2.on_packet_sent(t0, 0, 1, mss, true);
++        bbr2.on_packet_sent(t0, mss, 2, mss, true);
++        bbr2.on_packet_sent(t0, 2 * mss, 3, mss, true);
++
++        // Loss event while packet 3 remains in flight puts controller in recovery.
++        bbr2.on_congestion_event(
++            true,
++            3 * mss,
++            mss,
++            t0 + rtt,
++            &[Acked {
++                pkt_num: 2,
++                time_sent: t0,
++            }],
++            &[Lost {
++                packet_number: 1,
++                bytes_lost: mss,
++            }],
++            3,
++            &rtt_stats,
++            &mut stats,
++        );
++        assert!(bbr2.is_in_recovery());
++
++        // Clean next round clears recovery.
++        let t1 = t0 + rtt;
++        bbr2.on_packet_sent(t1, mss, 4, mss, true);
++        bbr2.on_congestion_event(
++            true,
++            2 * mss,
++            0,
++            t1 + rtt,
++            &[
++                Acked {
++                    pkt_num: 3,
++                    time_sent: t0,
++                },
++                Acked {
++                    pkt_num: 4,
++                    time_sent: t1,
++                },
++            ],
++            &[],
++            5,
++            &rtt_stats,
++            &mut stats,
++        );
++        assert!(!bbr2.is_in_recovery());
++    }
++
++    #[test]
++    fn bbr2_turbo_resists_2pct_random_loss_collapse() {
++        let mss = 1350;
++        let rtt = Duration::from_millis(200);
++        let rtt_stats = RttStats::new(rtt, Duration::from_millis(10));
++
++        let mut turbo =
++            BBRv2::new_with_mode(30, 100_000, mss, rtt, None, true, 0);
++        let mut stock =
++            BBRv2::new_with_mode(30, 100_000, mss, rtt, None, false, 0);
++        let mut turbo_stats = RecoveryStats::default();
++        let mut stock_stats = RecoveryStats::default();
++
++        let mut now = Instant::now();
++        let mut next_pn: u64 = 1;
++
++        // Phase 1: Establish steady high bandwidth (100 pkts / 200ms ~ 5.4 Mbps
++        // scaled up cleanly across 6 loss-free rounds so both exit Startup).
++        for _round in 0..8 {
++            let pkts_in_round = 100usize;
++            let mut acked = Vec::with_capacity(pkts_in_round);
++            let round_start = now;
++            for i in 0..pkts_in_round {
++                let send_t =
++                    round_start + Duration::from_micros((i as u64) * 1800);
++                let inflight = i * mss;
++                turbo.on_packet_sent(send_t, inflight, next_pn, mss, true);
++                stock.on_packet_sent(send_t, inflight, next_pn, mss, true);
++                acked.push(Acked {
++                    pkt_num: next_pn,
++                    time_sent: send_t,
++                });
++                next_pn += 1;
++            }
++            now = round_start + rtt;
++            let total_bytes = pkts_in_round * mss;
++            turbo.on_congestion_event(
++                true,
++                total_bytes,
++                0,
++                now,
++                &acked,
++                &[],
++                next_pn,
++                &rtt_stats,
++                &mut turbo_stats,
++            );
++            stock.on_congestion_event(
++                true,
++                total_bytes,
++                0,
++                now,
++                &acked,
++                &[],
++                next_pn,
++                &rtt_stats,
++                &mut stock_stats,
++            );
++        }
++
++        let baseline_bw = turbo.max_bandwidth().to_bytes_per_second();
++        assert!(baseline_bw > 0);
++
++        // Phase 2: Inject 2% random loss (2 packets lost out of 100 every round)
++        // across 20 rounds (4 seconds). `bbr2_turbo` must NOT ratchet-collapse!
++        for _round in 0..20 {
++            let pkts_in_round = 100usize;
++            let mut acked = Vec::with_capacity(pkts_in_round - 2);
++            let mut lost = Vec::with_capacity(2);
++            let round_start = now;
++            for i in 0..pkts_in_round {
++                let send_t =
++                    round_start + Duration::from_micros((i as u64) * 1800);
++                let inflight = i * mss;
++                turbo.on_packet_sent(send_t, inflight, next_pn, mss, true);
++                stock.on_packet_sent(send_t, inflight, next_pn, mss, true);
++                if i == 30 || i == 70 {
++                    lost.push(Lost {
++                        packet_number: next_pn,
++                        bytes_lost: mss,
++                    });
++                } else {
++                    acked.push(Acked {
++                        pkt_num: next_pn,
++                        time_sent: send_t,
++                    });
++                }
++                next_pn += 1;
++            }
++            now = round_start + rtt;
++            let total_bytes = pkts_in_round * mss;
++
++            // Split into 2 congestion events per round so loss_events_in_round >= 2.
++            let mid = acked.len() / 2;
++            turbo.on_congestion_event(
++                true,
++                total_bytes,
++                total_bytes / 2,
++                now - Duration::from_millis(5),
++                &acked[..mid],
++                &lost[..1],
++                next_pn - pkts_in_round as u64,
++                &rtt_stats,
++                &mut turbo_stats,
++            );
++            stock.on_congestion_event(
++                true,
++                total_bytes,
++                total_bytes / 2,
++                now - Duration::from_millis(5),
++                &acked[..mid],
++                &lost[..1],
++                next_pn - pkts_in_round as u64,
++                &rtt_stats,
++                &mut stock_stats,
++            );
++
++            turbo.on_congestion_event(
++                true,
++                total_bytes / 2,
++                0,
++                now,
++                &acked[mid..],
++                &lost[1..],
++                next_pn,
++                &rtt_stats,
++                &mut turbo_stats,
++            );
++            stock.on_congestion_event(
++                true,
++                total_bytes / 2,
++                0,
++                now,
++                &acked[mid..],
++                &lost[1..],
++                next_pn,
++                &rtt_stats,
++                &mut stock_stats,
++            );
++        }
++
++        let turbo_bw = turbo.bandwidth_estimate(&rtt_stats).to_bytes_per_second();
++        let turbo_cwnd = turbo.get_congestion_window();
++        // `bbr2_turbo` retains >= 85% of its baseline bandwidth and healthy cwnd.
++        assert!(
++            turbo_bw >= (baseline_bw * 85) / 100,
++            "bbr2_turbo collapsed under 2% loss: turbo_bw={turbo_bw}, baseline_bw={baseline_bw}"
++        );
++        assert!(
++            turbo_cwnd >= 100 * mss,
++            "bbr2_turbo cwnd collapsed under 2% loss: turbo_cwnd={turbo_cwnd}"
++        );
++        // Stock BBRv2 under the exact same 2% loss degrades significantly more.
++        assert!(
++            turbo_cwnd >= stock.get_congestion_window(),
++            "expected bbr2_turbo cwnd ({turbo_cwnd}) >= stock ({})",
++            stock.get_congestion_window()
++        );
++    }
++
++    #[test]
++    fn bbr2_turbo_max_cwnd_bytes_soft_cap() {
++        let mss = 1350;
++        let rtt = Duration::from_millis(200);
++        let cap = 16 * 1024 * 1024;
++        let bbr2 = BBRv2::new_with_mode(30, 100_000, mss, rtt, None, true, cap);
++        assert_eq!(bbr2.cwnd_limits.hi, cap);
++    }
+ }
+diff --git a/quiche/src/recovery/gcongestion/bbr2/mode.rs b/quiche/src/recovery/gcongestion/bbr2/mode.rs
+index 8960174..6edc0c9 100644
+--- a/quiche/src/recovery/gcongestion/bbr2/mode.rs
++++ b/quiche/src/recovery/gcongestion/bbr2/mode.rs
+@@ -91,6 +91,7 @@ pub(super) struct Cycle {
+ 
+     pub(super) last_cycle_probed_too_high: bool,
+     pub(super) last_cycle_stopped_risky_probe: bool,
++    pub(super) consecutive_probed_too_high: u8,
+ }
+ 
+ impl Default for Cycle {
+@@ -113,6 +114,7 @@ impl Default for Cycle {
+             is_sample_from_probing: false,
+             last_cycle_probed_too_high: false,
+             last_cycle_stopped_risky_probe: false,
++            consecutive_probed_too_high: 0,
+         }
+     }
+ }
+diff --git a/quiche/src/recovery/gcongestion/bbr2/network_model.rs b/quiche/src/recovery/gcongestion/bbr2/network_model.rs
+index ed1ad45..dd29857 100644
+--- a/quiche/src/recovery/gcongestion/bbr2/network_model.rs
++++ b/quiche/src/recovery/gcongestion/bbr2/network_model.rs
+@@ -105,25 +105,40 @@ impl MinRttFilter {
+ 
+ #[derive(Debug)]
+ struct MaxBandwidthFilter {
+-    max_bandwidth: [Bandwidth; 2],
++    max_bandwidth: [Bandwidth; 4],
++    active_len: usize,
+ }
+ 
+ impl MaxBandwidthFilter {
++    fn new(active_len: usize) -> Self {
++        Self {
++            max_bandwidth: [Bandwidth::zero(); 4],
++            active_len: active_len.clamp(2, 4),
++        }
++    }
++
+     fn get(&self) -> Bandwidth {
+-        self.max_bandwidth[0].max(self.max_bandwidth[1])
++        self.max_bandwidth[..self.active_len]
++            .iter()
++            .copied()
++            .fold(Bandwidth::zero(), Bandwidth::max)
+     }
+ 
+     fn update(&mut self, sample: Bandwidth) {
+-        self.max_bandwidth[1] = self.max_bandwidth[1].max(sample);
++        let newest = self.active_len - 1;
++        self.max_bandwidth[newest] = self.max_bandwidth[newest].max(sample);
+     }
+ 
+     fn advance(&mut self) {
+-        if self.max_bandwidth[1] == Bandwidth::zero() {
++        let newest = self.active_len - 1;
++        if self.max_bandwidth[newest] == Bandwidth::zero() {
+             return;
+         }
+ 
+-        self.max_bandwidth[0] = self.max_bandwidth[1];
+-        self.max_bandwidth[1] = Bandwidth::zero();
++        for i in 0..newest {
++            self.max_bandwidth[i] = self.max_bandwidth[i + 1];
++        }
++        self.max_bandwidth[newest] = Bandwidth::zero();
+     }
+ }
+ 
+@@ -195,10 +210,23 @@ pub(super) struct BBRv2NetworkModel {
+ 
+     /// Detector for persistent RTT jump episodes.
+     rtt_jump_detector: RttJumpDetector,
++
++    /// Current path MSS in bytes.
++    mss: usize,
++
++    /// Initial cwnd in bytes (for `inflight_hi` floor protection).
++    initial_cwnd: usize,
+ }
+ 
+ impl BBRv2NetworkModel {
++    #[allow(dead_code)]
+     pub(super) fn new(params: &Params, initial_rtt: Duration) -> Self {
++        Self::new_with_mss(params, initial_rtt, DEFAULT_MSS, 10 * DEFAULT_MSS)
++    }
++
++    pub(super) fn new_with_mss(
++        params: &Params, initial_rtt: Duration, mss: usize, initial_cwnd: usize,
++    ) -> Self {
+         BBRv2NetworkModel {
+             min_bytes_in_flight_in_round: usize::MAX,
+             inflight_hi_limited_in_round: false,
+@@ -216,9 +244,9 @@ impl BBRv2NetworkModel {
+                 min_rtt: initial_rtt,
+                 min_rtt_timestamp: Instant::now(),
+             },
+-            max_bandwidth_filter: MaxBandwidthFilter {
+-                max_bandwidth: [Bandwidth::zero(), Bandwidth::zero()],
+-            },
++            max_bandwidth_filter: MaxBandwidthFilter::new(
++                params.max_bandwidth_filter_cycles,
++            ),
+             cwnd_limited_before_aggregation_epoch: false,
+             cwnd_gain: params.startup_cwnd_gain,
+             pacing_gain: params.startup_pacing_gain,
+@@ -244,9 +272,24 @@ impl BBRv2NetworkModel {
+             latest_ack_rate: None,
+ 
+             rtt_jump_detector: RttJumpDetector::new(params.rtt_jump_detector),
++
++            mss: mss.max(1),
++            initial_cwnd,
+         }
+     }
+ 
++    pub(super) fn mss(&self) -> usize {
++        self.mss
++    }
++
++    pub(super) fn set_mss(&mut self, new_mss: usize) {
++        self.mss = new_mss.max(1);
++    }
++
++    pub(super) fn initial_cwnd(&self) -> usize {
++        self.initial_cwnd
++    }
++
+     #[cfg(feature = "qlog")]
+     pub(super) fn send_rate(&self) -> Option<Bandwidth> {
+         self.latest_send_rate
+@@ -453,6 +496,21 @@ impl BBRv2NetworkModel {
+             }
+ 
+             if self.bytes_lost_in_round > 0 {
++                if params.micro_loss_lower_bound_exempt {
++                    let ref_inflight = congestion_event
++                        .last_packet_send_state
++                        .bytes_in_flight
++                        .max(congestion_event.prior_bytes_in_flight)
++                        .max(self.bdp0())
++                        .max(1);
++                    let exempt_thresh = (ref_inflight as f32 *
++                        (params.loss_threshold * 0.5))
++                        as usize;
++                    if self.bytes_lost_in_round <= exempt_thresh {
++                        return;
++                    }
++                }
++
+                 if self.bandwidth_lo.is_none() {
+                     self.bandwidth_lo = Some(self.max_bandwidth());
+                 }
+@@ -675,8 +733,7 @@ impl BBRv2NetworkModel {
+     }
+ 
+     pub(super) fn queueing_threshold_extra_bytes(&self) -> usize {
+-        // TODO(vlad): 2 * mss
+-        2 * DEFAULT_MSS
++        2 * self.mss
+     }
+ 
+     pub(super) fn check_persistent_queue(
+diff --git a/quiche/src/recovery/gcongestion/bbr2/probe_bw.rs b/quiche/src/recovery/gcongestion/bbr2/probe_bw.rs
+index fcb2b4a..0d67672 100644
+--- a/quiche/src/recovery/gcongestion/bbr2/probe_bw.rs
++++ b/quiche/src/recovery/gcongestion/bbr2/probe_bw.rs
+@@ -42,7 +42,6 @@ use super::mode::CyclePhase;
+ use super::mode::Mode;
+ use super::mode::ModeImpl;
+ use super::network_model::BBRv2NetworkModel;
+-use super::network_model::DEFAULT_MSS;
+ use super::BBRv2CongestionEvent;
+ use super::BwLoMode;
+ use super::Limits;
+@@ -205,6 +204,12 @@ impl ProbeBW {
+         let cycle = &mut self.cycle;
+         cycle.last_cycle_probed_too_high = probed_too_high;
+         cycle.last_cycle_stopped_risky_probe = stopped_risky_probe;
++        if probed_too_high {
++            cycle.consecutive_probed_too_high =
++                cycle.consecutive_probed_too_high.saturating_add(1);
++        } else {
++            cycle.consecutive_probed_too_high = 0;
++        }
+ 
+         cycle.phase = CyclePhase::Down;
+         cycle.start_time = now;
+@@ -265,14 +270,14 @@ impl ProbeBW {
+         self.model.restart_round_early();
+     }
+ 
+-    fn enter_probe_up(&mut self, now: Instant, cwnd: usize) {
++    fn enter_probe_up(&mut self, now: Instant, cwnd: usize, params: &Params) {
+         let cycle = &mut self.cycle;
+ 
+         cycle.phase = CyclePhase::Up;
+         cycle.phase_start_time = now;
+         cycle.rounds_in_phase = 0;
+         cycle.is_sample_from_probing = true;
+-        self.raise_inflight_high_slope(cwnd);
++        self.raise_inflight_high_slope(cwnd, params);
+         self.model.restart_round_early();
+     }
+ 
+@@ -375,6 +380,7 @@ impl ProbeBW {
+             self.enter_probe_up(
+                 congestion_event.event_time,
+                 congestion_event.prior_cwnd,
++                params,
+             );
+         }
+     }
+@@ -402,9 +408,12 @@ impl ProbeBW {
+ 
+         let mut is_risky = false;
+         let mut is_queuing = false;
+-        if self.cycle.last_cycle_probed_too_high &&
+-            prior_in_flight >= self.model.inflight_hi()
+-        {
++        let risky_gate = if params.weaken_is_risky {
++            self.cycle.consecutive_probed_too_high >= 2
++        } else {
++            self.cycle.last_cycle_probed_too_high
++        };
++        if risky_gate && prior_in_flight >= self.model.inflight_hi() {
+             is_risky = true;
+         } else if self.cycle.rounds_in_phase > 0 {
+             if params.max_probe_up_queue_rounds > 0 {
+@@ -508,6 +517,14 @@ impl ProbeBW {
+                             .max(new_inflight_hi);
+                     }
+ 
++                    if params.inflight_hi_floor_bdp_ratio > 0.0 {
++                        let floor = ((self.model.bdp0() as f32 *
++                            params.inflight_hi_floor_bdp_ratio)
++                            as usize)
++                            .max(2 * self.model.initial_cwnd());
++                        new_inflight_hi = new_inflight_hi.max(floor);
++                    }
++
+                     self.model.set_inflight_hi(new_inflight_hi);
+                 }
+                 return AdaptUpperBoundsResult::AdaptedProbedTooHigh;
+@@ -551,7 +568,7 @@ impl ProbeBW {
+         if params.probe_bw_probe_reno_gain > 0.0 {
+             let reno_rounds = (params.probe_bw_probe_reno_gain *
+                 target_bytes_inflight as f32 /
+-                DEFAULT_MSS as f32) as usize;
++                self.model.mss() as f32) as usize;
+             rounds = reno_rounds.min(rounds);
+         }
+ 
+@@ -578,14 +595,18 @@ impl ProbeBW {
+         self.has_phase_lasted(self.model.min_rtt(), congestion_event)
+     }
+ 
+-    fn raise_inflight_high_slope(&mut self, cwnd: usize) {
+-        let growth_this_round = 1usize << self.cycle.probe_up_rounds;
++    fn raise_inflight_high_slope(&mut self, cwnd: usize, params: &Params) {
++        let shift = self
++            .cycle
++            .probe_up_rounds
++            .saturating_add(params.probe_up_initial_step_shift as usize)
++            .min(30);
++        let growth_this_round = 1usize << shift;
+         // Capping rounds at 30 limits `growth_this_round` to 1G and keeps
+-        // `probe_up_bytes` near one MSS. This grows `inflight_hi` by about one
+-        // packet per ACK.
++        // `probe_up_bytes` near one MSS.
+         self.cycle.probe_up_rounds = self.cycle.probe_up_rounds.add(1).min(30);
+         let probe_up_bytes = cwnd / growth_this_round;
+-        self.cycle.probe_up_bytes = Some(probe_up_bytes.max(DEFAULT_MSS));
++        self.cycle.probe_up_bytes = Some(probe_up_bytes.max(self.model.mss()));
+     }
+ 
+     fn probe_inflight_high_upward(
+@@ -620,7 +641,7 @@ impl ProbeBW {
+                 // can't underflow.
+                 self.cycle.probe_up_acked -= delta * probe_up_bytes;
+                 let new_inflight_hi =
+-                    self.model.inflight_hi() + delta * DEFAULT_MSS;
++                    self.model.inflight_hi() + delta * self.model.mss();
+                 if new_inflight_hi > self.model.inflight_hi() {
+                     self.model.set_inflight_hi(new_inflight_hi);
+                 }
+@@ -628,7 +649,7 @@ impl ProbeBW {
+         }
+ 
+         if congestion_event.end_of_round_trip {
+-            self.raise_inflight_high_slope(congestion_event.prior_cwnd);
++            self.raise_inflight_high_slope(congestion_event.prior_cwnd, params);
+         }
+     }
+ 
+@@ -693,7 +714,7 @@ mod tests {
+         let cycle = Cycle::default();
+         let mut probe_bw = ProbeBW { model, cycle };
+         probe_bw.model.set_inflight_hi(100_000);
+-        probe_bw.raise_inflight_high_slope(100_000);
++        probe_bw.raise_inflight_high_slope(100_000, params);
+         assert_eq!(probe_bw.cycle.probe_up_rounds, 1);
+         assert_eq!(probe_bw.cycle.probe_up_bytes, Some(100_000));
+ 
+diff --git a/quiche/src/recovery/gcongestion/bbr2/startup.rs b/quiche/src/recovery/gcongestion/bbr2/startup.rs
+index fa765ff..26ad571 100644
+--- a/quiche/src/recovery/gcongestion/bbr2/startup.rs
++++ b/quiche/src/recovery/gcongestion/bbr2/startup.rs
+@@ -183,6 +183,14 @@ impl Startup {
+                     .max(self.model.max_bytes_delivered_in_round());
+             }
+ 
++            if params.inflight_hi_floor_bdp_ratio > 0.0 {
++                let floor = ((self.model.bdp0() as f32 *
++                    params.inflight_hi_floor_bdp_ratio)
++                    as usize)
++                    .max(2 * self.model.initial_cwnd());
++                new_inflight_hi = new_inflight_hi.max(floor);
++            }
++
+             self.model.set_inflight_hi(new_inflight_hi);
+             self.model.set_full_bandwidth_reached();
+         }
+diff --git a/quiche/src/recovery/gcongestion/mod.rs b/quiche/src/recovery/gcongestion/mod.rs
+index 7111116..d9d2c55 100644
+--- a/quiche/src/recovery/gcongestion/mod.rs
++++ b/quiche/src/recovery/gcongestion/mod.rs
+@@ -241,6 +241,42 @@ pub struct BbrParams {
+     /// Selects the RTT jump detector implementation.
+     #[cfg(feature = "internal")]
+     pub rtt_jump_detector: Option<BbrRttJumpDetector>,
++
++    /// Controls multiplicative decrease factor `beta`.
++    pub beta: Option<f32>,
++
++    /// Controls the number of loss marking events to exit `PROBE_UP`.
++    pub probe_bw_full_loss_count: Option<usize>,
++
++    /// Controls `probe_bw_probe_base_duration` in milliseconds.
++    pub probe_bw_probe_base_duration_ms: Option<u64>,
++
++    /// Controls `probe_bw_probe_max_rounds`.
++    pub probe_bw_probe_max_rounds: Option<usize>,
++
++    /// Controls `inflight_hi_headroom` fraction.
++    pub inflight_hi_headroom: Option<f32>,
++
++    /// Floor for `inflight_hi` as a multiple of `bdp0` (0.0 disables floor).
++    pub inflight_hi_floor_bdp_ratio: Option<f32>,
++
++    /// Left-shift offset added to `probe_up_rounds` when raising `inflight_hi`.
++    pub probe_up_initial_step_shift: Option<u32>,
++
++    /// Number of ProbeBW cycles retained in `MaxBandwidthFilter` (clamped 2..=4).
++    pub max_bandwidth_filter_cycles: Option<usize>,
++
++    /// Add `max_ack_height` to queueing threshold in `PROBE_UP`.
++    pub add_ack_height_to_queueing_threshold: Option<bool>,
++
++    /// Ignore `inflight_hi` cap while in `PROBE_UP`.
++    pub probe_up_ignore_inflight_hi: Option<bool>,
++
++    /// Exempt mild single-round loss (<= 0.5 * loss_threshold) in `adapt_lower_bounds`.
++    pub micro_loss_lower_bound_exempt: Option<bool>,
++
++    /// Optional soft upper bound on `cwnd` in bytes (0 = unlimited).
++    pub max_cwnd_bytes: Option<usize>,
+ }
+ 
+ /// Selects which RTT jump detector BBR uses.
+diff --git a/quiche/src/recovery/gcongestion/recovery.rs b/quiche/src/recovery/gcongestion/recovery.rs
+index 59b7398..bf807c2 100644
+--- a/quiche/src/recovery/gcongestion/recovery.rs
++++ b/quiche/src/recovery/gcongestion/recovery.rs
+@@ -511,13 +511,23 @@ impl GRecovery {
+ 
+     pub fn new(recovery_config: &RecoveryConfig) -> Option<Self> {
+         let cc = match recovery_config.cc_algorithm {
+-            CongestionControlAlgorithm::Bbr2Gcongestion |
+-            CongestionControlAlgorithm::Bbr2Turbo => BBRv2::new(
++            CongestionControlAlgorithm::Bbr2Gcongestion => BBRv2::new_with_mode(
+                 recovery_config.initial_congestion_window_packets,
+                 MAX_WINDOW_PACKETS,
+                 recovery_config.max_send_udp_payload_size,
+                 recovery_config.initial_rtt,
+                 recovery_config.custom_bbr_params.as_ref(),
++                false,
++                recovery_config.max_cwnd_bytes,
++            ),
++            CongestionControlAlgorithm::Bbr2Turbo => BBRv2::new_with_mode(
++                recovery_config.initial_congestion_window_packets,
++                MAX_WINDOW_PACKETS,
++                recovery_config.max_send_udp_payload_size,
++                recovery_config.initial_rtt,
++                recovery_config.custom_bbr_params.as_ref(),
++                true,
++                recovery_config.max_cwnd_bytes,
+             ),
+             _ => return None,
+         };

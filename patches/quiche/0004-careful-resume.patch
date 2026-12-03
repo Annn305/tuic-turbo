@@ -1,0 +1,966 @@
+diff --git a/quiche/src/lib.rs b/quiche/src/lib.rs
+index 5ee0a4d..f57c805 100644
+--- a/quiche/src/lib.rs
++++ b/quiche/src/lib.rs
+@@ -5799,7 +5799,32 @@ impl<F: BufFactory> Connection<F> {
+     /// Returns whether pacing is enabled.
+     #[inline]
+     pub fn pacing_enabled(&self) -> bool {
+-        self.recovery_config.pacing
++        self.paths
++            .get_active()
++            .ok()
++            .map(|p| p.recovery.pacing_enabled())
++            .unwrap_or(self.recovery_config.pacing)
++    }
++
++    /// Returns the active path's current BBR bandwidth & min-RTT snapshot
++    /// `(btlbw_bytes_per_sec, min_rtt)` for Careful Resume caching.
++    #[inline]
++    pub fn bbr_resume_snapshot(&self) -> Option<(u64, Duration)> {
++        self.paths.get_active().ok()?.recovery.bbr_resume_snapshot()
++    }
++
++    /// Attempts to apply QUIC Careful Resume on the active path using a
++    /// previously observed `(btlbw_bytes_per_sec, min_rtt)` sample.
++    #[inline]
++    pub fn apply_careful_resume(
++        &mut self, saved_btlbw: u64, saved_min_rtt: Duration,
++        params: CarefulResumeParams,
++    ) -> bool {
++        let Ok(path) = self.paths.get_active_mut() else {
++            return false;
++        };
++        path.recovery
++            .apply_careful_resume(saved_btlbw, saved_min_rtt, params)
+     }
+ 
+     /// Returns the size of the send quantum, in bytes.
+@@ -9799,6 +9824,7 @@ pub use crate::path::SocketAddrIter;
+ pub use crate::recovery::Bbr1TurboParams;
+ pub use crate::recovery::BbrBwLoReductionStrategy;
+ pub use crate::recovery::BbrParams;
++pub use crate::recovery::CarefulResumeParams;
+ #[cfg(feature = "internal")]
+ pub use crate::recovery::BbrRttJumpDetector;
+ pub use crate::recovery::CongestionControlAlgorithm;
+diff --git a/quiche/src/recovery/congestion/bbr/mod.rs b/quiche/src/recovery/congestion/bbr/mod.rs
+index 43705bc..2f7bc1b 100644
+--- a/quiche/src/recovery/congestion/bbr/mod.rs
++++ b/quiche/src/recovery/congestion/bbr/mod.rs
+@@ -37,6 +37,7 @@
+ 
+ use super::*;
+ use crate::minmax::Minmax;
++use crate::recovery::CarefulResumeParams;
+ use crate::recovery::MINIMUM_WINDOW_PACKETS;
+ 
+ use std::time::Duration;
+@@ -232,6 +233,40 @@ pub struct State {
+     extra_acked_win_rtts: u64,
+     extra_acked_idx: usize,
+     pub(crate) extra_acked: [usize; 2],
++
++    // QUIC Careful Resume observation & guardrail state.
++    pub(crate) careful_resume: CarefulResumeState,
++}
++
++/// Internal BBR state for QUIC Careful Resume (unvalidated jump + guardrails).
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct CarefulResumeState {
++    pub active: bool,
++    pub completed: bool,
++    pub params: CarefulResumeParams,
++    pub baseline_rtt: Duration,
++    #[allow(dead_code)]
++    pub start_round: u64,
++    pub end_round: u64,
++    pub pacing_overridden: bool,
++    pub retreated: bool,
++    pub just_retreated: bool,
++}
++
++impl Default for CarefulResumeState {
++    fn default() -> Self {
++        Self {
++            active: false,
++            completed: false,
++            params: CarefulResumeParams::default(),
++            baseline_rtt: Duration::ZERO,
++            start_round: 0,
++            end_round: 0,
++            pacing_overridden: false,
++            retreated: false,
++            just_retreated: false,
++        }
++    }
+ }
+ 
+ impl State {
+@@ -302,10 +337,155 @@ impl State {
+             extra_acked_win_rtts: 0,
+             extra_acked_idx: 0,
+             extra_acked: [0, 0],
++
++            careful_resume: CarefulResumeState::default(),
+         }
+     }
+ }
+ 
++/// Export the current `(btlbw_bytes_per_sec, min_rtt)` snapshot for Careful Resume.
++pub(crate) fn bbr_resume_snapshot(
++    r: &Congestion, rtt_stats: &RttStats,
++) -> Option<(u64, Duration)> {
++    if !r.is_bbr {
++        return None;
++    }
++    let btlbw = r.bbr_state.btlbw;
++    if btlbw == 0 {
++        return None;
++    }
++    let min_rtt = if r.bbr_state.rtprop != Duration::MAX &&
++        !r.bbr_state.rtprop.is_zero()
++    {
++        r.bbr_state.rtprop
++    } else if !rtt_stats.min_rtt.is_zero() {
++        *rtt_stats.min_rtt
++    } else {
++        return None;
++    };
++    Some((btlbw, min_rtt))
++}
++
++/// Attempt to activate QUIC Careful Resume on a BBR / BBR-Turbo connection.
++pub(crate) fn bbr_apply_careful_resume(
++    r: &mut Congestion, current_min_rtt: Duration, saved_btlbw: u64,
++    saved_min_rtt: Duration, params: CarefulResumeParams, now: Instant,
++) -> bool {
++    if !r.is_bbr ||
++        saved_btlbw == 0 ||
++        saved_min_rtt.is_zero() ||
++        current_min_rtt.is_zero()
++    {
++        return false;
++    }
++
++    // Only apply during initial Startup before filled_pipe and at most once.
++    if r.bbr_state.filled_pipe ||
++        r.bbr_state.state != BBRStateMachine::Startup ||
++        r.bbr_state.careful_resume.active ||
++        r.bbr_state.careful_resume.completed
++    {
++        return false;
++    }
++
++    // Validate RTT proximity when rtt_match_max_ratio > 0.
++    if params.rtt_match_max_ratio > 0.0 &&
++        current_min_rtt.as_secs_f64() >
++            saved_min_rtt.as_secs_f64() * params.rtt_match_max_ratio
++    {
++        return false;
++    }
++
++    let jump_ratio = params.jump_ratio.clamp(0.10, 0.90);
++    let mut target_bw = (saved_btlbw as f64 * jump_ratio) as u64;
++    if r.is_bbr_turbo && r.bbr1_turbo_params.bandwidth_ceiling_mbps > 0 {
++        let ceiling_bps =
++            r.bbr1_turbo_params.bandwidth_ceiling_mbps * 1_000_000 / 8;
++        target_bw = target_bw.min(ceiling_bps);
++    }
++    if target_bw == 0 {
++        return false;
++    }
++
++    let current_cwnd = r.congestion_window;
++    let mut cap = if params.max_jump_bytes > 0 {
++        params.max_jump_bytes
++    } else {
++        usize::MAX
++    };
++    let effective_max = per_ack::effective_max_cwnd_bytes(r);
++    if effective_max > 0 {
++        cap = cap.min(effective_max);
++    }
++    let raw_target_cwnd =
++        (target_bw as f64 * current_min_rtt.as_secs_f64()) as usize;
++    let target_cwnd = raw_target_cwnd.min(cap).max(current_cwnd);
++
++    // Seed RTprop if still sentinel so BDP calculations immediately work.
++    if r.bbr_state.rtprop == Duration::MAX {
++        r.bbr_state.rtprop = current_min_rtt;
++        r.bbr_state.rtprop_stamp = now;
++    }
++
++    // Seed BtlBw filter and estimate to target_bw (never lower than current).
++    let seeded_bw = r.bbr_state.btlbw.max(target_bw);
++    let filter_time =
++        r.bbr_state.start_time + Duration::from_secs(r.bbr_state.round_count);
++    r.bbr_state.btlbwfilter.reset(filter_time, seeded_bw);
++    r.bbr_state.btlbw = seeded_bw;
++
++    // Jump congestion window and update pacing rate.
++    r.congestion_window = target_cwnd;
++    r.bbr_state.target_cwnd = target_cwnd;
++    pacing::bbr_set_pacing_rate(r);
++
++    // Start observation window from current round.
++    let rounds = params.safe_retreat_rounds.max(1);
++    let start_round = r.bbr_state.round_count;
++    r.bbr_state.next_round_delivered = r.delivery_rate.delivered();
++    r.bbr_state.careful_resume = CarefulResumeState {
++        active: true,
++        completed: true,
++        params,
++        baseline_rtt: current_min_rtt,
++        start_round,
++        end_round: start_round.saturating_add(rounds),
++        pacing_overridden: false,
++        retreated: false,
++        just_retreated: false,
++    };
++
++    true
++}
++
++/// Execute Safe Retreat during the Careful Resume observation window.
++fn bbr_careful_resume_retreat(r: &mut Congestion, now: Instant) {
++    let factor = r
++        .bbr_state
++        .careful_resume
++        .params
++        .retreat_factor
++        .clamp(0.10, 0.95);
++    let min_cwnd = per_ack::bbr_min_pipe_cwnd(r);
++
++    r.congestion_window =
++        ((r.congestion_window as f64 * factor) as usize).max(min_cwnd);
++
++    let scaled_bw = ((r.bbr_state.btlbw as f64 * factor) as u64).max(1);
++    let filter_time =
++        r.bbr_state.start_time + Duration::from_secs(r.bbr_state.round_count);
++    r.bbr_state.btlbwfilter.reset(filter_time, scaled_bw);
++    r.bbr_state.btlbw = scaled_bw;
++
++    r.bbr_state.careful_resume.active = false;
++    r.bbr_state.careful_resume.retreated = true;
++    r.bbr_state.careful_resume.just_retreated = true;
++
++    r.bbr_state.filled_pipe = true;
++    per_ack::bbr_enter_probe_bw(r, now);
++    pacing::bbr_set_pacing_rate(r);
++}
++
+ // When entering the recovery episode.
+ fn bbr_enter_recovery(r: &mut Congestion, in_flight: usize, now: Instant) {
+     r.bbr_state.prior_cwnd = per_ack::bbr_save_cwnd(r);
+@@ -354,7 +534,7 @@ fn on_packet_sent(
+ 
+ fn on_packets_acked(
+     r: &mut Congestion, bytes_in_flight: usize, packets: &mut Vec<Acked>,
+-    now: Instant, _rtt_stats: &RttStats,
++    now: Instant, rtt_stats: &RttStats,
+ ) {
+     // Capture the last acked packet's send timestamp BEFORE draining `packets`.
+     // Reading `packets.last()` after `packets.drain(..)` was a dead-code bug
+@@ -373,6 +553,26 @@ fn on_packets_acked(
+             acked_bytes + p.size
+         });
+ 
++    // Careful Resume observation window guardrails & safe landing.
++    if r.bbr_state.careful_resume.active {
++        let cr = r.bbr_state.careful_resume;
++        let rtt_inflated = cr.params.retreat_rtt_ratio > 0.0 &&
++            !rtt_stats.latest_rtt.is_zero() &&
++            !cr.baseline_rtt.is_zero() &&
++            rtt_stats.latest_rtt.as_secs_f64() >
++                cr.baseline_rtt.as_secs_f64() * cr.params.retreat_rtt_ratio;
++
++        if rtt_inflated {
++            bbr_careful_resume_retreat(r, now);
++        } else if r.bbr_state.round_count >= cr.end_round {
++            r.bbr_state.careful_resume.active = false;
++            if cr.params.skip_drain_on_success {
++                r.bbr_state.filled_pipe = true;
++                per_ack::bbr_enter_probe_bw(r, now);
++            }
++        }
++    }
++
+     if let Some(time_sent) = last_acked_time_sent {
+         if !r.in_congestion_recovery(time_sent) && r.bbr_state.in_recovery {
+             // Upon exiting loss recovery.
+@@ -382,6 +582,7 @@ fn on_packets_acked(
+ 
+     per_ack::bbr_update_control_parameters(r, bytes_in_flight, now);
+ 
++    r.bbr_state.careful_resume.just_retreated = false;
+     r.bbr_state.newly_lost_bytes = 0;
+     r.bbr_state.probe_lost_bytes = 0;
+ }
+@@ -393,6 +594,17 @@ fn congestion_event(
+     r.bbr_state.probe_lost_bytes =
+         r.bbr_state.probe_lost_bytes.saturating_add(lost_bytes);
+ 
++    // Careful Resume loss guardrail: retreat immediately on any loss during
++    // the unvalidated observation window.
++    if r.bbr_state.careful_resume.active &&
++        r.bbr_state.careful_resume.params.retreat_on_loss &&
++        lost_bytes > 0
++    {
++        bbr_careful_resume_retreat(r, now);
++        r.bbr_state.newly_lost_bytes = 0;
++        return;
++    }
++
+     // Micro-loss fast path for `bbr_turbo`: small random cross-ocean loss
+     // (< micro_loss_threshold AND <= 4 * MSS) does NOT lock into
+     // `packet_conservation` recovery mode, keeping cwnd >= 0.9 * target_cwnd.
+@@ -1112,6 +1324,290 @@ mod tests {
+         assert_eq!(r.congestion.bbr_state.state, BBRStateMachine::ProbeRTT);
+         assert_eq!(r.congestion.bbr_state.pacing_gain, 1.0);
+     }
++
++    fn seed_initial_rtt(
++        r: &mut LegacyRecovery, pn: &mut u64, now: &mut Instant, rtt: Duration,
++    ) {
++        let mss = r.max_datagram_size;
++        let pkt = Sent {
++            pkt_num: *pn,
++            frames: smallvec![],
++            time_sent: *now,
++            time_acked: None,
++            time_lost: None,
++            size: mss,
++            ack_eliciting: true,
++            in_flight: true,
++            delivered: r.congestion.delivery_rate.delivered(),
++            delivered_time: *now,
++            first_sent_time: *now,
++            is_app_limited: false,
++            tx_in_flight: 0,
++            lost: 0,
++            has_data: false,
++            is_pmtud_probe: false,
++        };
++        r.on_packet_sent(
++            pkt,
++            packet::Epoch::Application,
++            HandshakeStatus::default(),
++            *now,
++            "",
++        );
++        *now += rtt;
++        let mut acked = ranges::RangeSet::default();
++        acked.insert(*pn..*pn + 1);
++        r.on_ack_received(
++            &acked,
++            0,
++            packet::Epoch::Application,
++            HandshakeStatus::default(),
++            *now,
++            None,
++            "",
++        )
++        .unwrap();
++        *pn += 1;
++    }
++
++    #[test]
++    fn careful_resume_jump_50_and_70_percent_with_cap() {
++        for (ratio, expected_bw, expected_cwnd) in [
++            (0.50, 10_000_000u64, 2_000_000usize),
++            (0.70, 14_000_000u64, 2_800_000usize),
++        ] {
++            let mut cfg = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
++            cfg.set_cc_algorithm(CongestionControlAlgorithm::BbrTurbo);
++            cfg.enable_pacing(false);
++
++            let mut r = LegacyRecovery::new(&cfg);
++            let mut now = Instant::now();
++            let mut pn = 0;
++            let rtt = Duration::from_millis(200);
++            seed_initial_rtt(&mut r, &mut pn, &mut now, rtt);
++
++            assert!(!r.pacing_enabled());
++
++            let params = CarefulResumeParams {
++                jump_ratio: ratio,
++                max_jump_bytes: 4 * 1024 * 1024,
++                pacing_during_resume: true,
++                ..CarefulResumeParams::default()
++            };
++
++            // Saved: 20 MB/s @ 200ms RTT (BDP = 4 MiB).
++            assert!(r.apply_careful_resume(20_000_000, rtt, params));
++            assert_eq!(r.congestion.bbr_state.btlbw, expected_bw);
++            assert_eq!(r.cwnd(), expected_cwnd);
++            assert!(r.congestion.bbr_state.careful_resume.active);
++            assert!(r.pacing_enabled());
++
++            // Snapshot exports valid (btlbw, min_rtt).
++            let snap = r.bbr_resume_snapshot().expect("snapshot must exist");
++            assert_eq!(snap.0, expected_bw);
++            assert_eq!(snap.1, rtt);
++
++            // Second call on same connection must be rejected.
++            assert!(!r.apply_careful_resume(20_000_000, rtt, params));
++        }
++
++        // Verify max_jump_bytes hard cap.
++        let mut cfg = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
++        cfg.set_cc_algorithm(CongestionControlAlgorithm::BBR);
++        let mut r = LegacyRecovery::new(&cfg);
++        let mut now = Instant::now();
++        let mut pn = 0;
++        let rtt = Duration::from_millis(200);
++        seed_initial_rtt(&mut r, &mut pn, &mut now, rtt);
++
++        let params = CarefulResumeParams {
++            jump_ratio: 0.70,
++            max_jump_bytes: 1_500_000,
++            ..CarefulResumeParams::default()
++        };
++        assert!(r.apply_careful_resume(50_000_000, rtt, params));
++        assert_eq!(r.cwnd(), 1_500_000);
++    }
++
++    #[test]
++    fn careful_resume_rejects_when_rtt_exceeds_match_ratio() {
++        let mut cfg = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
++        cfg.set_cc_algorithm(CongestionControlAlgorithm::BbrTurbo);
++        cfg.enable_pacing(false);
++
++        let mut r = LegacyRecovery::new(&cfg);
++        let mut now = Instant::now();
++        let mut pn = 0;
++        // Current RTT is 320ms vs saved 200ms (1.60x > 1.50x).
++        seed_initial_rtt(&mut r, &mut pn, &mut now, Duration::from_millis(320));
++        let cwnd_before = r.cwnd();
++
++        let params = CarefulResumeParams {
++            rtt_match_max_ratio: 1.50,
++            ..CarefulResumeParams::default()
++        };
++        assert!(!r.apply_careful_resume(
++            20_000_000,
++            Duration::from_millis(200),
++            params,
++        ));
++        assert_eq!(r.cwnd(), cwnd_before);
++        assert!(!r.congestion.bbr_state.careful_resume.active);
++        assert!(!r.pacing_enabled());
++    }
++
++    #[test]
++    fn careful_resume_loss_triggers_safe_retreat_and_restores_pacing() {
++        let mut cfg = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
++        cfg.set_cc_algorithm(CongestionControlAlgorithm::BbrTurbo);
++        cfg.enable_pacing(false);
++
++        let mut r = LegacyRecovery::new(&cfg);
++        let mut now = Instant::now();
++        let mut pn = 0;
++        let mss = r.max_datagram_size;
++        let rtt = Duration::from_millis(200);
++        seed_initial_rtt(&mut r, &mut pn, &mut now, rtt);
++
++        let params = CarefulResumeParams {
++            jump_ratio: 0.50,
++            pacing_during_resume: true,
++            retreat_on_loss: true,
++            retreat_factor: 0.50,
++            safe_retreat_rounds: 2,
++            ..CarefulResumeParams::default()
++        };
++        assert!(r.apply_careful_resume(20_000_000, rtt, params));
++        let jumped_cwnd = r.cwnd();
++        let jumped_bw = r.congestion.bbr_state.btlbw;
++        assert!(r.pacing_enabled());
++
++        // Send 5 packets, then ACK only the last 3 -> first 2 declared lost.
++        let base_pn = pn;
++        for _ in 0..5 {
++            let pkt = Sent {
++                pkt_num: pn,
++                frames: smallvec![],
++                time_sent: now,
++                time_acked: None,
++                time_lost: None,
++                size: mss,
++                ack_eliciting: true,
++                in_flight: true,
++                delivered: r.congestion.delivery_rate.delivered(),
++                delivered_time: now,
++                first_sent_time: now,
++                is_app_limited: false,
++                tx_in_flight: 0,
++                lost: 0,
++                has_data: false,
++                is_pmtud_probe: false,
++            };
++            r.on_packet_sent(
++                pkt,
++                packet::Epoch::Application,
++                HandshakeStatus::default(),
++                now,
++                "",
++            );
++            pn += 1;
++        }
++
++        now += rtt;
++        let mut acked = ranges::RangeSet::default();
++        acked.insert((base_pn + 2)..(base_pn + 5));
++        let out = r
++            .on_ack_received(
++                &acked,
++                0,
++                packet::Epoch::Application,
++                HandshakeStatus::default(),
++                now,
++                None,
++                "",
++            )
++            .unwrap();
++        assert!(out.lost_packets > 0);
++        assert!(!r.congestion.bbr_state.careful_resume.active);
++        assert!(r.congestion.bbr_state.careful_resume.retreated);
++        assert!(!r.pacing_enabled(), "original pacing=false must be restored");
++        assert_eq!(r.cwnd(), (jumped_cwnd as f64 * 0.50) as usize);
++        assert_eq!(r.congestion.bbr_state.btlbw, (jumped_bw as f64 * 0.50) as u64);
++        assert_eq!(r.congestion.bbr_state.state, BBRStateMachine::ProbeBW);
++    }
++
++    #[test]
++    fn careful_resume_rtt_inflation_triggers_safe_retreat() {
++        let mut cfg = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
++        cfg.set_cc_algorithm(CongestionControlAlgorithm::BbrTurbo);
++        cfg.enable_pacing(false);
++
++        let mut r = LegacyRecovery::new(&cfg);
++        let mut now = Instant::now();
++        let mut pn = 0;
++        let rtt = Duration::from_millis(100);
++        seed_initial_rtt(&mut r, &mut pn, &mut now, rtt);
++
++        let params = CarefulResumeParams {
++            jump_ratio: 0.50,
++            pacing_during_resume: true,
++            retreat_rtt_ratio: 1.60,
++            retreat_factor: 0.50,
++            safe_retreat_rounds: 3,
++            ..CarefulResumeParams::default()
++        };
++        assert!(r.apply_careful_resume(20_000_000, rtt, params));
++        let jumped_cwnd = r.cwnd();
++        assert!(r.pacing_enabled());
++
++        // Next packet experiences 200ms RTT (2.0x > 1.6x baseline 100ms).
++        seed_initial_rtt(&mut r, &mut pn, &mut now, Duration::from_millis(200));
++
++        assert!(!r.congestion.bbr_state.careful_resume.active);
++        assert!(r.congestion.bbr_state.careful_resume.retreated);
++        assert!(!r.pacing_enabled());
++        assert_eq!(r.cwnd(), (jumped_cwnd as f64 * 0.50) as usize);
++        assert_eq!(r.congestion.bbr_state.state, BBRStateMachine::ProbeBW);
++    }
++
++    #[test]
++    fn careful_resume_safe_landing_skips_drain_and_restores_pacing() {
++        let mut cfg = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
++        cfg.set_cc_algorithm(CongestionControlAlgorithm::BbrTurbo);
++        cfg.enable_pacing(false);
++
++        let mut r = LegacyRecovery::new(&cfg);
++        let mut now = Instant::now();
++        let mut pn = 0;
++        let rtt = Duration::from_millis(100);
++        seed_initial_rtt(&mut r, &mut pn, &mut now, rtt);
++
++        let params = CarefulResumeParams {
++            jump_ratio: 0.50,
++            pacing_during_resume: true,
++            skip_drain_on_success: true,
++            retreat_on_loss: true,
++            retreat_rtt_ratio: 1.60,
++            safe_retreat_rounds: 2,
++            ..CarefulResumeParams::default()
++        };
++        assert!(r.apply_careful_resume(20_000_000, rtt, params));
++        assert!(r.pacing_enabled());
++        assert_eq!(r.congestion.bbr_state.state, BBRStateMachine::Startup);
++
++        // Round 1: healthy RTT, still observing.
++        seed_initial_rtt(&mut r, &mut pn, &mut now, Duration::from_millis(110));
++        assert!(r.congestion.bbr_state.careful_resume.active);
++        assert!(r.pacing_enabled());
++
++        // Round 2: healthy RTT, reaches end_round -> safe landing to ProbeBW!
++        seed_initial_rtt(&mut r, &mut pn, &mut now, Duration::from_millis(105));
++        assert!(!r.congestion.bbr_state.careful_resume.active);
++        assert!(!r.congestion.bbr_state.careful_resume.retreated);
++        assert!(r.congestion.bbr_state.filled_pipe);
++        assert_eq!(r.congestion.bbr_state.state, BBRStateMachine::ProbeBW);
++        assert!(!r.pacing_enabled(), "pacing must be restored after landing");
++    }
+ }
+ 
+ mod init;
+diff --git a/quiche/src/recovery/congestion/bbr/per_ack.rs b/quiche/src/recovery/congestion/bbr/per_ack.rs
+index 14781fc..b5eee80 100644
+--- a/quiche/src/recovery/congestion/bbr/per_ack.rs
++++ b/quiche/src/recovery/congestion/bbr/per_ack.rs
+@@ -80,7 +80,7 @@ fn rtprop_filter_len(r: &Congestion) -> Duration {
+ }
+ 
+ #[inline]
+-fn effective_max_cwnd_bytes(r: &Congestion) -> usize {
++pub(crate) fn effective_max_cwnd_bytes(r: &Congestion) -> usize {
+     if r.bbr1_turbo_params.max_cwnd_bytes > 0 {
+         r.bbr1_turbo_params.max_cwnd_bytes
+     } else {
+@@ -312,7 +312,9 @@ fn bbr_set_cwnd(r: &mut Congestion, bytes_in_flight: usize) {
+     bbr_update_target_cwnd(r);
+     bbr_modulate_cwnd_for_recovery(r, bytes_in_flight);
+ 
+-    if !r.bbr_state.packet_conservation {
++    if r.bbr_state.careful_resume.just_retreated {
++        r.congestion_window = r.congestion_window.max(bbr_min_pipe_cwnd(r));
++    } else if !r.bbr_state.packet_conservation {
+         if r.bbr_state.filled_pipe {
+             r.congestion_window = cmp::min(
+                 r.congestion_window + acked_bytes,
+@@ -328,6 +330,18 @@ fn bbr_set_cwnd(r: &mut Congestion, bytes_in_flight: usize) {
+         r.congestion_window = r.congestion_window.max(bbr_min_pipe_cwnd(r));
+     }
+ 
++    if r.bbr_state.careful_resume.active &&
++        r.bbr_state.careful_resume.params.max_jump_bytes > 0
++    {
++        let cap = r
++            .bbr_state
++            .careful_resume
++            .params
++            .max_jump_bytes
++            .max(bbr_min_pipe_cwnd(r));
++        r.congestion_window = r.congestion_window.min(cap);
++    }
++
+     bbr_modulate_cwnd_for_probe_rtt(r);
+ 
+     let max_cwnd = effective_max_cwnd_bytes(r);
+@@ -339,6 +353,12 @@ fn bbr_set_cwnd(r: &mut Congestion, bytes_in_flight: usize) {
+ 
+ // 4.3.2.2.  Estimating When Startup has Filled the Pipe
+ fn bbr_check_full_pipe(r: &mut Congestion) {
++    // While in the Careful Resume observation window, defer Startup exit to
++    // the Careful Resume landing / retreat handler.
++    if r.bbr_state.careful_resume.active {
++        return;
++    }
++
+     // No need to check for a full pipe now.
+     if r.bbr_state.filled_pipe ||
+         !r.bbr_state.round_start ||
+@@ -433,7 +453,7 @@ fn probe_bw_pacing_gain(r: &Congestion, idx: usize) -> f64 {
+ }
+ 
+ // 4.3.4.3.  Gain Cycling Algorithm
+-fn bbr_enter_probe_bw(r: &mut Congestion, now: Instant) {
++pub(crate) fn bbr_enter_probe_bw(r: &mut Congestion, now: Instant) {
+     let cycle_len = probe_bw_cycle_len(r);
+     let bbr = &mut r.bbr_state;
+ 
+diff --git a/quiche/src/recovery/congestion/mod.rs b/quiche/src/recovery/congestion/mod.rs
+index f0d2ff3..3baaa00 100644
+--- a/quiche/src/recovery/congestion/mod.rs
++++ b/quiche/src/recovery/congestion/mod.rs
+@@ -92,6 +92,8 @@ pub struct Congestion {
+ 
+     pub(crate) bbr1_turbo_params: Bbr1TurboParams,
+ 
++    pub(crate) is_bbr: bool,
++
+     pub(crate) is_bbr_turbo: bool,
+ 
+     pub(crate) initial_rtt: Duration,
+@@ -162,6 +164,12 @@ impl Congestion {
+                 .custom_bbr1_turbo_params
+                 .unwrap_or_default(),
+ 
++            is_bbr: matches!(
++                recovery_config.cc_algorithm,
++                CongestionControlAlgorithm::BBR |
++                    CongestionControlAlgorithm::BbrTurbo
++            ),
++
+             is_bbr_turbo: recovery_config.cc_algorithm ==
+                 CongestionControlAlgorithm::BbrTurbo,
+ 
+diff --git a/quiche/src/recovery/congestion/recovery.rs b/quiche/src/recovery/congestion/recovery.rs
+index 6737c22..219d8de 100644
+--- a/quiche/src/recovery/congestion/recovery.rs
++++ b/quiche/src/recovery/congestion/recovery.rs
+@@ -435,6 +435,16 @@ pub struct LegacyRecovery {
+     /// How many non-ack-eliciting packets have been sent.
+     outstanding_non_ack_eliciting: usize,
+ 
++    /// Whether pacing is currently enabled on this path (may be temporarily
++    /// enabled during Careful Resume's observation window).
++    pacing_enabled: bool,
++
++    /// Original configured pacing setting to restore after Careful Resume exits.
++    original_pacing_enabled: bool,
++
++    /// Next packet release timestamp when `pacing_enabled` is true.
++    next_pacing_time: ReleaseTime,
++
+     pub congestion: Congestion,
+ 
+     /// A resusable list of acks.
+@@ -478,12 +488,29 @@ impl LegacyRecovery {
+ 
+             outstanding_non_ack_eliciting: 0,
+ 
++            pacing_enabled: recovery_config.pacing,
++
++            original_pacing_enabled: recovery_config.pacing,
++
++            next_pacing_time: ReleaseTime::Immediate,
++
+             congestion: Congestion::from_config(recovery_config),
+ 
+             newly_acked: Vec::new(),
+         }
+     }
+ 
++    #[inline]
++    fn sync_careful_resume_pacing(&mut self) {
++        if !self.congestion.bbr_state.careful_resume.active &&
++            self.congestion.bbr_state.careful_resume.pacing_overridden
++        {
++            self.pacing_enabled = self.original_pacing_enabled;
++            self.next_pacing_time = ReleaseTime::Immediate;
++            self.congestion.bbr_state.careful_resume.pacing_overridden = false;
++        }
++    }
++
+     #[cfg(test)]
+     pub fn new(config: &crate::Config) -> Self {
+         Self::new_with_config(&RecoveryConfig::from_config(config))
+@@ -609,6 +636,8 @@ impl LegacyRecovery {
+ 
+             self.bytes_in_flight
+                 .saturating_subtract(loss.lost_bytes, now);
++
++            self.sync_careful_resume_pacing();
+         };
+ 
+         self.bytes_in_flight
+@@ -698,6 +727,16 @@ impl RecoveryOps for LegacyRecovery {
+             self.epochs[epoch].in_flight_count += 1;
+             self.bytes_in_flight.add(sent_bytes, now);
+ 
++            if self.pacing_enabled {
++                let rate = self.congestion.bbr_state.pacing_rate;
++                if rate > 0 {
++                    let delay =
++                        Duration::from_secs_f64(sent_bytes as f64 / rate as f64);
++                    self.next_pacing_time.set_max(now);
++                    self.next_pacing_time.inc(delay);
++                }
++            }
++
+             self.set_loss_detection_timer(handshake_status, now);
+         }
+ 
+@@ -715,7 +754,11 @@ impl RecoveryOps for LegacyRecovery {
+     }
+ 
+     fn get_packet_send_time(&self, now: Instant) -> Instant {
+-        now
++        if self.pacing_enabled {
++            self.get_next_release_time().time(now).unwrap_or(now)
++        } else {
++            now
++        }
+     }
+ 
+     // `peer_sent_ack_ranges` should not be used without validation.
+@@ -795,6 +838,8 @@ impl RecoveryOps for LegacyRecovery {
+             now,
+         );
+ 
++        self.sync_careful_resume_pacing();
++
+         self.bytes_in_flight.saturating_subtract(acked_bytes, now);
+ 
+         self.pto_count = 0;
+@@ -1147,10 +1192,49 @@ impl RecoveryOps for LegacyRecovery {
+     }
+ 
+     fn get_next_release_time(&self) -> ReleaseDecision {
+-        ReleaseDecision {
+-            time: ReleaseTime::Immediate,
+-            allow_burst: false,
++        if self.pacing_enabled {
++            ReleaseDecision {
++                time: self.next_pacing_time,
++                allow_burst: false,
++            }
++        } else {
++            ReleaseDecision {
++                time: ReleaseTime::Immediate,
++                allow_burst: false,
++            }
++        }
++    }
++
++    fn pacing_enabled(&self) -> bool {
++        self.pacing_enabled
++    }
++
++    fn bbr_resume_snapshot(&self) -> Option<(u64, Duration)> {
++        super::bbr::bbr_resume_snapshot(&self.congestion, &self.rtt_stats)
++    }
++
++    fn apply_careful_resume(
++        &mut self, saved_btlbw: u64, saved_min_rtt: Duration,
++        params: crate::recovery::CarefulResumeParams,
++    ) -> bool {
++        let Some(current_min_rtt) = self.min_rtt().filter(|d| !d.is_zero())
++        else {
++            return false;
++        };
++        let activated = super::bbr::bbr_apply_careful_resume(
++            &mut self.congestion,
++            current_min_rtt,
++            saved_btlbw,
++            saved_min_rtt,
++            params,
++            Instant::now(),
++        );
++        if activated && params.pacing_during_resume && !self.pacing_enabled {
++            self.pacing_enabled = true;
++            self.next_pacing_time = ReleaseTime::Immediate;
++            self.congestion.bbr_state.careful_resume.pacing_overridden = true;
+         }
++        activated
+     }
+ 
+     fn gcongestion_enabled(&self) -> bool {
+diff --git a/quiche/src/recovery/gcongestion/pacer.rs b/quiche/src/recovery/gcongestion/pacer.rs
+index 53aff40..d922129 100644
+--- a/quiche/src/recovery/gcongestion/pacer.rs
++++ b/quiche/src/recovery/gcongestion/pacer.rs
+@@ -113,6 +113,11 @@ impl Pacer {
+         }
+     }
+ 
++    #[inline]
++    pub fn is_enabled(&self) -> bool {
++        self.enabled
++    }
++
+     #[cfg(feature = "qlog")]
+     pub fn state_str(&self) -> &'static str {
+         self.sender.state_str()
+diff --git a/quiche/src/recovery/gcongestion/recovery.rs b/quiche/src/recovery/gcongestion/recovery.rs
+index b1a7488..42152a2 100644
+--- a/quiche/src/recovery/gcongestion/recovery.rs
++++ b/quiche/src/recovery/gcongestion/recovery.rs
+@@ -1188,6 +1188,27 @@ impl RecoveryOps for GRecovery {
+         self.pacer.get_next_release_time()
+     }
+ 
++    fn pacing_enabled(&self) -> bool {
++        self.pacer.is_enabled()
++    }
++
++    fn bbr_resume_snapshot(&self) -> Option<(u64, Duration)> {
++        let bw = self.pacer.max_bandwidth().to_bytes_per_second();
++        let min_rtt = self.min_rtt()?;
++        if bw > 0 && !min_rtt.is_zero() {
++            Some((bw, min_rtt))
++        } else {
++            None
++        }
++    }
++
++    fn apply_careful_resume(
++        &mut self, _saved_btlbw: u64, _saved_min_rtt: Duration,
++        _params: crate::recovery::CarefulResumeParams,
++    ) -> bool {
++        false
++    }
++
+     fn gcongestion_enabled(&self) -> bool {
+         true
+     }
+diff --git a/quiche/src/recovery/mod.rs b/quiche/src/recovery/mod.rs
+index 5ff4528..b739050 100644
+--- a/quiche/src/recovery/mod.rs
++++ b/quiche/src/recovery/mod.rs
+@@ -167,6 +167,46 @@ impl Default for Bbr1TurboParams {
+     }
+ }
+ 
++/// Parameters controlling QUIC Careful Resume (warm-start from historical BtlBw).
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct CarefulResumeParams {
++    /// Fraction of historical bottleneck bandwidth to jump to (clamped to 0.10..=0.90).
++    pub jump_ratio: f64,
++    /// Hard cap on target congestion window in bytes during Careful Resume.
++    pub max_jump_bytes: usize,
++    /// Temporarily enable pacing during the unvalidated observation window,
++    /// restoring the original pacing setting on exit.
++    pub pacing_during_resume: bool,
++    /// Skip `Drain` and transition directly to `ProbeBW` when observation succeeds.
++    pub skip_drain_on_success: bool,
++    /// Require current `min_rtt <= saved_min_rtt * rtt_match_max_ratio` (<= 0 disables).
++    pub rtt_match_max_ratio: f64,
++    /// Trigger Safe Retreat if packet loss occurs during the observation window.
++    pub retreat_on_loss: bool,
++    /// Trigger Safe Retreat if `latest_rtt > baseline_rtt * retreat_rtt_ratio` (<= 0 disables).
++    pub retreat_rtt_ratio: f64,
++    /// Scale factor applied to `cwnd` and `btlbw` on Safe Retreat (clamped to 0.10..=0.95).
++    pub retreat_factor: f64,
++    /// Number of packet-timed RTT rounds to observe before landing safely.
++    pub safe_retreat_rounds: u64,
++}
++
++impl Default for CarefulResumeParams {
++    fn default() -> Self {
++        Self {
++            jump_ratio: 0.50,
++            max_jump_bytes: 4 * 1024 * 1024,
++            pacing_during_resume: true,
++            skip_drain_on_success: true,
++            rtt_match_max_ratio: 1.50,
++            retreat_on_loss: true,
++            retreat_rtt_ratio: 1.60,
++            retreat_factor: 0.50,
++            safe_retreat_rounds: 2,
++        }
++    }
++}
++
+ #[derive(Clone, Copy, PartialEq)]
+ pub struct RecoveryConfig {
+     pub initial_rtt: Duration,
+@@ -384,6 +424,15 @@ pub trait RecoveryOps {
+ 
+     fn get_next_release_time(&self) -> ReleaseDecision;
+ 
++    fn pacing_enabled(&self) -> bool;
++
++    fn bbr_resume_snapshot(&self) -> Option<(u64, Duration)>;
++
++    fn apply_careful_resume(
++        &mut self, saved_btlbw: u64, saved_min_rtt: Duration,
++        params: CarefulResumeParams,
++    ) -> bool;
++
+     fn gcongestion_enabled(&self) -> bool;
+ }
+ 

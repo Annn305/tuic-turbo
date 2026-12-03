@@ -1,0 +1,116 @@
+diff --git a/crates/tuic-server/src/config.rs b/crates/tuic-server/src/config.rs
+index 5cf6bcf..88a05c6 100644
+--- a/crates/tuic-server/src/config.rs
++++ b/crates/tuic-server/src/config.rs
+@@ -563,6 +563,9 @@ pub struct QuicheTurboConfig {
+ 
+ 	#[serde(skip_serializing_if = "Option::is_none")]
+ 	pub bbr2: Option<wind_tuic::Bbr2gcConfig>,
++
++	/// Optional server-side QUIC Careful Resume tuning (disabled by default).
++	pub careful_resume: wind_tuic::CarefulResumeConfig,
+ }
+ 
+ /// The `default` rule is mandatory when named rules are present; other named
+@@ -1877,6 +1880,89 @@ max_bandwidth_filter_cycles = 4
+ 		}
+ 	}
+ 
++	#[tokio::test]
++	async fn test_quiche_careful_resume_config_deserialization_and_unknown_fields() {
++		// 1. Default: disabled with expected defaults when section is omitted.
++		let omitted = r#"
++server = "127.0.0.1:443"
++
++[backend]
++mode = "quiche"
++"#;
++		let parsed_default = test_parse_config(omitted, ".toml").await.unwrap();
++		let cr_def = parsed_default.backend.quiche.turbo.careful_resume;
++		assert!(!cr_def.enabled);
++		assert!((cr_def.jump_ratio - 0.50).abs() < 1e-9);
++		assert_eq!(cr_def.max_jump_bytes, 4_194_304);
++		assert_eq!(cr_def.ttl_secs, 1800);
++		assert_eq!(cr_def.min_sample_bytes, 524_288);
++		assert!(cr_def.pacing_during_resume);
++		assert!(cr_def.skip_drain_on_success);
++		assert!((cr_def.rtt_match_max_ratio - 1.50).abs() < 1e-9);
++		assert!(cr_def.retreat_on_loss);
++		assert!((cr_def.retreat_rtt_ratio - 1.60).abs() < 1e-9);
++		assert!((cr_def.retreat_factor - 0.50).abs() < 1e-9);
++		assert_eq!(cr_def.safe_retreat_rounds, 2);
++
++		// 2. Full custom configuration with jump_ratio = 0.70 and all guardrails.
++		let custom = r#"
++server = "127.0.0.1:443"
++
++[backend]
++mode = "quiche"
++
++[backend.quiche.congestion_control]
++controller = "bbr_turbo"
++
++[backend.quiche.turbo.careful_resume]
++enabled = true
++jump_ratio = 0.70
++max_jump_bytes = 6291456
++ttl_secs = 900
++min_sample_bytes = 1048576
++pacing_during_resume = true
++skip_drain_on_success = false
++rtt_match_max_ratio = 1.35
++retreat_on_loss = true
++retreat_rtt_ratio = 1.45
++retreat_factor = 0.60
++safe_retreat_rounds = 3
++"#;
++		let parsed_custom = test_parse_config(custom, ".toml").await.unwrap();
++		let cr = parsed_custom.backend.quiche.turbo.careful_resume;
++		assert!(cr.enabled);
++		assert!((cr.jump_ratio - 0.70).abs() < 1e-9);
++		assert_eq!(cr.max_jump_bytes, 6_291_456);
++		assert_eq!(cr.ttl_secs, 900);
++		assert_eq!(cr.min_sample_bytes, 1_048_576);
++		assert!(cr.pacing_during_resume);
++		assert!(!cr.skip_drain_on_success);
++		assert!((cr.rtt_match_max_ratio - 1.35).abs() < 1e-9);
++		assert!(cr.retreat_on_loss);
++		assert!((cr.retreat_rtt_ratio - 1.45).abs() < 1e-9);
++		assert!((cr.retreat_factor - 0.60).abs() < 1e-9);
++		assert_eq!(cr.safe_retreat_rounds, 3);
++
++		#[cfg(not(target_arch = "loongarch64"))]
++		{
++			let opts = crate::plugin::quiche_connection_opts(&parsed_custom);
++			assert_eq!(opts.turbo.careful_resume, cr);
++		}
++
++		// 3. Unknown fields (including removed `share_across_users`) must be rejected.
++		let unknown_field = r#"
++server = "127.0.0.1:443"
++
++[backend]
++mode = "quiche"
++
++[backend.quiche.turbo.careful_resume]
++enabled = true
++share_across_users = true
++"#;
++		assert!(test_parse_config(unknown_field, ".toml").await.is_err());
++	}
++
+ 	#[tokio::test]
+ 	async fn test_backend_mode_defaults_to_quinn() {
+ 		let result = test_parse_config("server = \"127.0.0.1:8080\"\n", ".toml").await.unwrap();
+diff --git a/crates/tuic-server/src/plugin.rs b/crates/tuic-server/src/plugin.rs
+index 40d7ac3..3ea5a22 100644
+--- a/crates/tuic-server/src/plugin.rs
++++ b/crates/tuic-server/src/plugin.rs
+@@ -84,6 +84,7 @@ pub(crate) fn quiche_connection_opts(cfg: &Config) -> wind_tuic::quiche::Connect
+ 		socket_recv_buffer_size: quiche.turbo.socket_recv_buffer_size,
+ 		socket_send_buffer_size: quiche.turbo.socket_send_buffer_size,
+ 		bbr1: quiche.turbo.bbr1,
++		careful_resume: quiche.turbo.careful_resume,
+ 	};
+ 	wind_tuic::quiche::ConnectionOpts {
+ 		max_idle_timeout: quiche.max_idle_time,

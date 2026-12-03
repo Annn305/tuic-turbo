@@ -1,0 +1,48 @@
+name: Bug Report
+description: Report a bug, build failure, or unexpected behavior in TUIC v2.1.0-turbo
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please sanitize all private domains, IP addresses, UUIDs, and passwords before submitting!
+  - type: input
+    id: version
+    attributes:
+      label: Release / Commit Version
+      description: Output of `tuic-server --version` or commit hash
+      placeholder: "v2.1.0-turbo"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Target Architecture & OS
+      options:
+        - linux-x86_64
+        - linux-x86_64-v3
+        - linux-x86_64-ivybridge
+        - linux-aarch64
+        - Source / Self-built
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug or regression.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Sanitized Configuration (`config.toml`)
+      description: Replace all domains, IPs, UUIDs, and passwords with placeholders.
+      render: toml
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs
+      description: Paste sanitized `journalctl` or build output here.
+      render: shell

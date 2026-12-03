@@ -1,0 +1,155 @@
+# =============================================================================
+# TUIC v2.1.0-turbo Production Server Configuration Template
+# =============================================================================
+# NOTE: Replace placeholder credentials, certificate paths, and domains before use.
+# NOTE: `[backend.quiche.congestion_control]`, `[backend.quiche.turbo]`,
+# `[backend.quiche.turbo.bbr1]`, and `[backend.quiche.turbo.careful_resume]`
+# enforce `#[serde(deny_unknown_fields)]` -- verify field names carefully.
+
+log_level = "warn"
+server = "[::]:443"
+udp_relay_ipv6 = true
+dual_stack = true
+auth_timeout = "8s"
+zero_rtt_handshake = false
+max_external_packet_size = 1500
+
+[users]
+# Generate your own UUIDv4 (`uuidgen`) and strong random password.
+"00000000-0000-4000-8000-000000000000" = "CHANGE_ME_STRONG_PASSWORD"
+
+[tls]
+certificate = "/etc/tuic/cert.pem"
+private_key = "/etc/tuic/key.pem"
+alpn = ["h3"]
+
+[backend]
+mode = "quiche"
+
+[backend.quiche]
+# Keep 0-RTT disabled in production unless replay risk is explicitly accepted.
+zero_rtt = false
+# Increase to "50s" if enabling Careful Resume across short idle pauses.
+max_idle_time = "30s"
+max_concurrent_bi_streams = 512
+max_concurrent_uni_streams = 512
+# Safety cap preventing rc=56 stalls under high-BDP concurrent transfers.
+max_outstanding_sent_packets = 100000
+
+# Asymmetric receive/send windows tuned for high-BDP links without OOM:
+# 16 MiB / 24 MiB connection window + 8 MiB / 16 MiB per-stream window.
+send_window = 33554432
+receive_window = 16777216
+init_conn_receive_window = 16777216
+max_conn_receive_window = 25165824
+init_stream_receive_window = 8388608
+max_stream_receive_window = 16777216
+
+# QUIC UDP payload limits (defaults: 1350 bytes).
+max_recv_udp_payload_size = 1350
+max_send_udp_payload_size = 1350
+
+[backend.quiche.congestion_control]
+# Supported controllers:
+#   "bbr" (default), "bbr_turbo", "bbr2", "bbr2_turbo", "bbr3", "cubic", "newreno"
+controller = "bbr"
+
+# Initial congestion window in bytes (rounded down to whole send packets of 1350 B).
+# Math: 150 packets * 1350 bytes/packet = 202500 bytes (sweet spot for ~150-200 ms RTT).
+# Conservative baseline: 30 packets * 1350 B = 40500 bytes.
+initial_window = 202500
+
+[backend.quiche.turbo]
+# Tolerate cross-ocean ECMP packet reordering before declaring loss.
+enable_relaxed_loss_threshold = true
+initial_packet_threshold = 5
+max_ack_delay_ms = 10
+# Allow client NAT rebinding / Wi-Fi <-> cellular connection migration.
+disable_active_migration = false
+active_connection_id_limit = 4
+dgram_max_queue_len = 2048
+# Trigger MAX_DATA / MAX_STREAM_DATA early (< window * 2 / 3) to prevent upload stalls.
+early_window_update = true
+# Keep quiche userspace pacing disabled when kernel `fq` qdisc handles pacing;
+# enabling userspace pacing alongside fq can severely throttle throughput.
+enable_pacing = false
+# Shortest-Job-First stream scheduler: boost short interactive flows (< 64 KiB)
+# while deprioritizing elephant transfers (>= 1 MiB).
+stream_priority_sjf = true
+sjf_boost_bytes = 65536
+sjf_elephant_bytes = 1048576
+# Zero-copy stream send in BridgeDriver.
+zero_copy_stream_send = true
+# Soft cwnd upper bound in bytes (16 MiB; set 0 for unlimited).
+max_cwnd_bytes = 16777216
+# Optional soft bandwidth ceiling in Mbps (0 = unlimited).
+bandwidth_ceiling_mbps = 0
+# Requested UDP socket SO_RCVBUF / SO_SNDBUF in bytes (8 MiB).
+socket_recv_buffer_size = 8388608
+socket_send_buffer_size = 8388608
+
+[backend.quiche.turbo.bbr1]
+# Active when controller = "bbr_turbo".
+enable_extra_acked = true
+extra_acked_max_bdp_ratio = 0.5
+probe_rtt_bdp_fraction = 0.5
+probe_rtt_interval_ms = 15000
+micro_loss_threshold = 0.03
+startup_cwnd_gain = 2.25
+probe_bw_drain_gain = 0.85
+max_cwnd_bytes = 0
+bandwidth_ceiling_mbps = 0
+
+[backend.quiche.turbo.bbr2]
+# Active when controller = "bbr2_turbo" or "bbr2".
+loss_threshold = 0.08
+beta = 0.15
+startup_full_loss_count = 16
+probe_bw_full_loss_count = 4
+probe_bw_probe_base_duration_ms = 800
+enable_reno_coexistence = false
+inflight_hi_headroom = 0.05
+inflight_hi_floor_bdp_ratio = 1.0
+max_probe_up_queue_rounds = 0
+probe_up_initial_step_shift = 3
+max_bandwidth_filter_cycles = 4
+
+[backend.quiche.turbo.careful_resume]
+# Server-side QUIC Careful Resume warm-start (disabled by default).
+# Set enabled = true after validating path stability on your target host.
+enabled = false
+jump_ratio = 0.50
+max_jump_bytes = 4194304
+ttl_secs = 1800
+min_sample_bytes = 524288
+pacing_during_resume = true
+skip_drain_on_success = true
+rtt_match_max_ratio = 1.50
+retreat_on_loss = true
+retreat_rtt_ratio = 1.60
+retreat_factor = 0.50
+safe_retreat_rounds = 2
+
+[masquerade]
+enabled = true
+upstream = "https://example.com"
+
+[outbound.default]
+type = "direct"
+ip_mode = "v6first"
+# Do NOT enable `tfo = true` unless your kernel and peer paths are verified.
+
+[dns]
+mode = "custom"
+servers = ["udp://[2001:4860:4860::8888]:53", "udp://[2606:4700:4700::1111]:53"]
+stack_prefer = "v6first"
+
+[experimental]
+drop_loopback = true
+drop_private = true
+
+[restful]
+enabled = false
+addr = "127.0.0.1:8080"
+secret = "CHANGE_ME_SECRET"
+maximum_clients_per_user = 0

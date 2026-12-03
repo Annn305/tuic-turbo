@@ -1,0 +1,2235 @@
+diff --git a/quiche/src/lib.rs b/quiche/src/lib.rs
+index a011d27..e717d0f 100644
+--- a/quiche/src/lib.rs
++++ b/quiche/src/lib.rs
+@@ -587,6 +587,8 @@ pub struct Config {
+ 
+     cc_algorithm: CongestionControlAlgorithm,
+     custom_bbr_params: Option<BbrParams>,
++    custom_bbr1_turbo_params: Option<Bbr1TurboParams>,
++    max_cwnd_bytes: usize,
+     initial_congestion_window_packets: usize,
+     unchecked_congestion_window: usize,
+     enable_relaxed_loss_threshold: bool,
+@@ -671,6 +673,8 @@ impl Config {
+             grease: true,
+             cc_algorithm: CongestionControlAlgorithm::CUBIC,
+             custom_bbr_params: None,
++            custom_bbr1_turbo_params: None,
++            max_cwnd_bytes: 0,
+             initial_congestion_window_packets:
+                 DEFAULT_INITIAL_CONGESTION_WINDOW_PACKETS,
+             unchecked_congestion_window: usize::MAX,
+@@ -1150,6 +1154,16 @@ impl Config {
+         self.custom_bbr_params = Some(custom_bbr_settings);
+     }
+ 
++    /// Sets custom `bbr_turbo` (enhanced BBRv1) parameters.
++    pub fn set_bbr1_turbo_params(&mut self, params: Bbr1TurboParams) {
++        self.custom_bbr1_turbo_params = Some(params);
++    }
++
++    /// Sets an optional soft upper bound on congestion window in bytes (0 = unlimited).
++    pub fn set_max_cwnd_bytes(&mut self, max_cwnd_bytes: usize) {
++        self.max_cwnd_bytes = max_cwnd_bytes;
++    }
++
+     /// Sets the congestion control algorithm used by string.
+     ///
+     /// The default value is `cubic`. On error `Error::CongestionControl`
+@@ -9753,6 +9767,7 @@ pub use crate::path::PathEvent;
+ pub use crate::path::PathStats;
+ pub use crate::path::SocketAddrIter;
+ 
++pub use crate::recovery::Bbr1TurboParams;
+ pub use crate::recovery::BbrBwLoReductionStrategy;
+ pub use crate::recovery::BbrParams;
+ #[cfg(feature = "internal")]
+diff --git a/quiche/src/minmax.rs b/quiche/src/minmax.rs
+index 1fb1cd2..e6e3dd7 100644
+--- a/quiche/src/minmax.rs
++++ b/quiche/src/minmax.rs
+@@ -118,7 +118,6 @@ impl<T: PartialOrd + Copy> Minmax<T> {
+     }
+ 
+     /// Updates the max estimate based on the given measurement, and returns it.
+-    #[cfg(test)]
+     pub fn running_max(&mut self, win: Duration, time: Instant, meas: T) -> T {
+         let val = MinmaxSample { time, value: meas };
+ 
+diff --git a/quiche/src/recovery/congestion/bbr/init.rs b/quiche/src/recovery/congestion/bbr/init.rs
+new file mode 100644
+index 0000000..65a623b
+--- /dev/null
++++ b/quiche/src/recovery/congestion/bbr/init.rs
+@@ -0,0 +1,99 @@
++// Copyright (C) 2022, Cloudflare, Inc.
++// All rights reserved.
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are
++// met:
++//
++//     * Redistributions of source code must retain the above copyright notice,
++//       this list of conditions and the following disclaimer.
++//
++//     * Redistributions in binary form must reproduce the above copyright
++//       notice, this list of conditions and the following disclaimer in the
++//       documentation and/or other materials provided with the distribution.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
++// IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++// THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++// PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
++// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
++// LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
++// NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++// SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++use super::*;
++
++use std::time::Instant;
++
++// BBR Functions at Initialization.
++//
++
++// 4.3.1.  Initialization Steps
++pub fn bbr_init(r: &mut Congestion) {
++    let now = Instant::now();
++    let bbr = &mut r.bbr_state;
++
++    // Use Duration::MAX sentinel until the first real RTT sample arrives so
++    // bbr_inflight() does not use an inflated initial_rtt (333ms) as RTprop.
++    bbr.rtprop = Duration::MAX;
++    bbr.rtprop_stamp = now;
++    bbr.ack_epoch_mstamp = now;
++    bbr.next_round_delivered = r.delivery_rate.delivered();
++
++    r.send_quantum = r.max_datagram_size;
++
++    bbr_init_round_counting(r);
++    bbr_init_full_pipe(r);
++    // Enter startup BEFORE initializing pacing_rate so pacing_gain is non-zero.
++    bbr_enter_startup(r);
++    bbr_init_pacing_rate(r);
++}
++
++// 4.1.1.3.  Tracking Time for the BBR.BtlBw Max Filter
++fn bbr_init_round_counting(r: &mut Congestion) {
++    let bbr = &mut r.bbr_state;
++
++    bbr.next_round_delivered = 0;
++    bbr.round_start = false;
++    bbr.round_count = 0;
++}
++
++// 4.2.1.  Pacing Rate
++fn bbr_init_pacing_rate(r: &mut Congestion) {
++    let bbr = &mut r.bbr_state;
++
++    let srtt = r.initial_rtt.as_secs_f64().max(0.001);
++
++    // At init, cwnd is initcwnd.
++    let nominal_bandwidth = r.congestion_window as f64 / srtt;
++
++    bbr.pacing_rate = (bbr.pacing_gain * nominal_bandwidth) as u64;
++}
++
++// 4.3.2.1.  Startup Dynamics
++pub fn bbr_enter_startup(r: &mut Congestion) {
++    let is_turbo = r.is_bbr_turbo;
++    let turbo_cwnd_gain = r.bbr1_turbo_params.startup_cwnd_gain;
++    let bbr = &mut r.bbr_state;
++
++    bbr.state = BBRStateMachine::Startup;
++    if is_turbo {
++        bbr.pacing_gain = BBR_TURBO_STARTUP_PACING_GAIN;
++        bbr.cwnd_gain = turbo_cwnd_gain;
++    } else {
++        bbr.pacing_gain = BBR_HIGH_GAIN;
++        bbr.cwnd_gain = BBR_HIGH_GAIN;
++    }
++}
++
++// 4.3.2.2.  Estimating When Startup has Filled the Pipe
++fn bbr_init_full_pipe(r: &mut Congestion) {
++    let bbr = &mut r.bbr_state;
++
++    bbr.filled_pipe = false;
++    bbr.full_bw = 0;
++    bbr.full_bw_count = 0;
++}
+diff --git a/quiche/src/recovery/congestion/bbr/mod.rs b/quiche/src/recovery/congestion/bbr/mod.rs
+new file mode 100644
+index 0000000..43705bc
+--- /dev/null
++++ b/quiche/src/recovery/congestion/bbr/mod.rs
+@@ -0,0 +1,1120 @@
++// Copyright (C) 2022, Cloudflare, Inc.
++// All rights reserved.
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are
++// met:
++//
++//     * Redistributions of source code must retain the above copyright notice,
++//       this list of conditions and the following disclaimer.
++//
++//     * Redistributions in binary form must reproduce the above copyright
++//       notice, this list of conditions and the following disclaimer in the
++//       documentation and/or other materials provided with the distribution.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
++// IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++// THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++// PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
++// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
++// LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
++// NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++// SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++//! BBR and BBR-Turbo Congestion Control
++//!
++//! Pure BBRv1 (`CongestionControlAlgorithm::BBR`) follows:
++//! <https://tools.ietf.org/html/draft-cardwell-iccrg-bbr-congestion-control-00>
++//! with native bug fixes (`bbr_exit_recovery` and `bbr_init`).
++//!
++//! `CongestionControlAlgorithm::BbrTurbo` adds cross-ocean enhancements:
++//! `ExtraAcked` ACK aggregation compensation, smooth `0.5 * BDP` ProbeRTT,
++//! micro-loss fast path (<3% loss without `packet_conservation` lock),
++//! decoupled Startup gains (`2.885 / 2.25`), and 6-phase loss-tolerant ProbeBW.
++
++use super::*;
++use crate::minmax::Minmax;
++use crate::recovery::MINIMUM_WINDOW_PACKETS;
++
++use std::time::Duration;
++
++use super::CongestionControlOps;
++
++pub(crate) static BBR: CongestionControlOps = CongestionControlOps {
++    on_init,
++    on_mtu_update: |_| {},
++    on_packet_sent,
++    on_packets_acked,
++    congestion_event,
++    checkpoint,
++    rollback,
++    #[cfg(feature = "qlog")]
++    state_str,
++    debug_fmt,
++};
++
++pub(crate) static BBR_TURBO: CongestionControlOps = CongestionControlOps {
++    on_init,
++    on_mtu_update: |_| {},
++    on_packet_sent,
++    on_packets_acked,
++    congestion_event,
++    checkpoint,
++    rollback,
++    #[cfg(feature = "qlog")]
++    state_str,
++    debug_fmt,
++};
++
++/// A constant specifying the length of the BBR.BtlBw max filter window for
++/// BBR.BtlBwFilter, BtlBwFilterLen is 10 packet-timed round trips.
++const BTLBW_FILTER_LEN: Duration = Duration::from_secs(10);
++
++/// A constant specifying the minimum time interval between ProbeRTT states: 10
++/// secs.
++const PROBE_RTT_INTERVAL: Duration = Duration::from_secs(10);
++
++/// A constant specifying the length of the RTProp min filter window.
++const RTPROP_FILTER_LEN: Duration = PROBE_RTT_INTERVAL;
++
++/// A constant specifying the minimum gain value that will allow the sending
++/// rate to double each round (2/ln(2) ~= 2.89), used in Startup mode for both
++/// BBR.pacing_gain and BBR.cwnd_gain.
++const BBR_HIGH_GAIN: f64 = 2.89;
++
++/// Decoupled Startup pacing gain for `bbr_turbo` (2/ln(2) ~= 2.885).
++const BBR_TURBO_STARTUP_PACING_GAIN: f64 = 2.885;
++
++/// The minimal cwnd value BBR tries to target using: 4 packets, or 4 * SMSS
++const BBR_MIN_PIPE_CWND_PKTS: usize = 4;
++
++/// The number of phases in the standard BBR ProbeBW gain cycle: 8.
++const BBR_GAIN_CYCLE_LEN: usize = 8;
++
++/// The number of phases in the `bbr_turbo` ProbeBW gain cycle: 6.
++const BBR_TURBO_GAIN_CYCLE_LEN: usize = 6;
++
++/// A constant specifying the minimum duration for which ProbeRTT state holds
++/// inflight to BBRMinPipeCwnd or fewer packets: 200 ms.
++const PROBE_RTT_DURATION: Duration = Duration::from_millis(200);
++
++/// Standard Pacing Gain Cycle.
++const PACING_GAIN_CYCLE: [f64; BBR_GAIN_CYCLE_LEN] =
++    [5.0 / 4.0, 3.0 / 4.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
++
++/// A constant to check BBR.BtlBW is still growing.
++const BTLBW_GROWTH_TARGET: f64 = 1.25;
++
++/// BBR Internal State Machine.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum BBRStateMachine {
++    Startup,
++    Drain,
++    ProbeBW,
++    ProbeRTT,
++}
++
++impl From<BBRStateMachine> for &'static str {
++    fn from(state: BBRStateMachine) -> &'static str {
++        match state {
++            BBRStateMachine::Startup => "bbr_startup",
++            BBRStateMachine::Drain => "bbr_drain",
++            BBRStateMachine::ProbeBW => "bbr_probe_bw",
++            BBRStateMachine::ProbeRTT => "bbr_probe_rtt",
++        }
++    }
++}
++
++/// BBR Specific State Variables.
++pub struct State {
++    // The current state of a BBR flow in the BBR state machine.
++    pub(crate) state: BBRStateMachine,
++
++    // The current pacing rate for a BBR flow, which controls inter-packet
++    // spacing.
++    pub(crate) pacing_rate: u64,
++
++    // BBR's estimated bottleneck bandwidth available to the transport flow,
++    // estimated from the maximum delivery rate sample in a sliding window.
++    pub(crate) btlbw: u64,
++
++    // The max filter used to estimate BBR.BtlBw.
++    btlbwfilter: Minmax<u64>,
++
++    // BBR's estimated two-way round-trip propagation delay of the path,
++    // estimated from the windowed minimum recent round-trip delay sample.
++    pub(crate) rtprop: Duration,
++
++    // The wall clock time at which the current BBR.RTProp sample was obtained.
++    rtprop_stamp: Instant,
++
++    // A boolean recording whether the BBR.RTprop has expired and is due for a
++    // refresh with an application idle period or a transition into ProbeRTT
++    // state.
++    rtprop_expired: bool,
++
++    // The dynamic gain factor used to scale BBR.BtlBw to produce
++    // BBR.pacing_rate.
++    pub(crate) pacing_gain: f64,
++
++    // The dynamic gain factor used to scale the estimated BDP to produce a
++    // congestion window (cwnd).
++    pub(crate) cwnd_gain: f64,
++
++    // A boolean that records whether BBR estimates that it has ever fully
++    // utilized its available bandwidth ("filled the pipe").
++    pub(crate) filled_pipe: bool,
++
++    // Count of packet-timed round trips elapsed so far.
++    round_count: u64,
++
++    // A boolean that BBR sets to true once per packet-timed round trip,
++    // on ACKs that advance BBR.round_count.
++    round_start: bool,
++
++    // packet.delivered value denoting the end of a packet-timed round trip.
++    next_round_delivered: u64,
++
++    // Timestamp when ProbeRTT state ends.
++    probe_rtt_done_stamp: Option<Instant>,
++
++    // Checking if a roundtrip in ProbeRTT state ends.
++    probe_rtt_round_done: bool,
++
++    // Checking if in the packet conservation mode during recovery.
++    pub(crate) packet_conservation: bool,
++
++    // Saved cwnd before loss recovery.
++    pub(crate) prior_cwnd: usize,
++
++    // Checking if restarting from idle.
++    idle_restart: bool,
++
++    // Baseline level delivery rate for full pipe estimator.
++    full_bw: u64,
++
++    // The number of round for full pipe estimator without much growth.
++    full_bw_count: usize,
++
++    // Last time cycle_index is updated.
++    cycle_stamp: Instant,
++
++    // Current index of pacing_gain_cycle[].
++    cycle_index: usize,
++
++    // The upper bound on the volume of data BBR allows in flight.
++    pub(crate) target_cwnd: usize,
++
++    // Whether in the recovery episode.
++    pub(crate) in_recovery: bool,
++
++    // Start time of the connection.
++    start_time: Instant,
++
++    // Newly marked lost data size in bytes (for recovery cwnd modulation).
++    newly_lost_bytes: usize,
++
++    // Total newly lost bytes in the current event (for ProbeBW loss threshold).
++    probe_lost_bytes: usize,
++
++    // Newly acked data size in bytes.
++    newly_acked_bytes: usize,
++
++    // bytes_in_flight before processing this ACK.
++    prior_bytes_in_flight: usize,
++
++    // ExtraAcked (ACK aggregation compensation) state (zero heap allocation).
++    ack_epoch_acked: usize,
++    ack_epoch_mstamp: Instant,
++    extra_acked_win_rtts: u64,
++    extra_acked_idx: usize,
++    pub(crate) extra_acked: [usize; 2],
++}
++
++impl State {
++    pub fn new() -> Self {
++        let now = Instant::now();
++
++        State {
++            state: BBRStateMachine::Startup,
++
++            pacing_rate: 0,
++
++            btlbw: 0,
++
++            btlbwfilter: Minmax::new(0),
++
++            rtprop: Duration::MAX,
++
++            rtprop_stamp: now,
++
++            rtprop_expired: false,
++
++            pacing_gain: 0.0,
++
++            cwnd_gain: 0.0,
++
++            filled_pipe: false,
++
++            round_count: 0,
++
++            round_start: false,
++
++            next_round_delivered: 0,
++
++            probe_rtt_done_stamp: None,
++
++            probe_rtt_round_done: false,
++
++            packet_conservation: false,
++
++            prior_cwnd: 0,
++
++            idle_restart: false,
++
++            full_bw: 0,
++
++            full_bw_count: 0,
++
++            cycle_stamp: now,
++
++            cycle_index: 0,
++
++            target_cwnd: 0,
++
++            in_recovery: false,
++
++            start_time: now,
++
++            newly_lost_bytes: 0,
++
++            probe_lost_bytes: 0,
++
++            newly_acked_bytes: 0,
++
++            prior_bytes_in_flight: 0,
++
++            ack_epoch_acked: 0,
++            ack_epoch_mstamp: now,
++            extra_acked_win_rtts: 0,
++            extra_acked_idx: 0,
++            extra_acked: [0, 0],
++        }
++    }
++}
++
++// When entering the recovery episode.
++fn bbr_enter_recovery(r: &mut Congestion, in_flight: usize, now: Instant) {
++    r.bbr_state.prior_cwnd = per_ack::bbr_save_cwnd(r);
++
++    if r.is_bbr_turbo {
++        let bdp_floor = (0.75 * per_ack::bbr_estimated_bdp(r)) as usize;
++        r.congestion_window = in_flight
++            .max(bdp_floor)
++            .max(per_ack::bbr_min_pipe_cwnd(r));
++    } else {
++        r.congestion_window = in_flight.max(r.max_datagram_size);
++    }
++
++    r.congestion_recovery_start_time = Some(now);
++
++    r.bbr_state.packet_conservation = true;
++    r.bbr_state.in_recovery = true;
++
++    r.bbr_state.newly_lost_bytes = 0;
++
++    // Start round now.
++    r.bbr_state.next_round_delivered = r.delivery_rate.delivered();
++}
++
++// When exiting the recovery episode.
++fn bbr_exit_recovery(r: &mut Congestion) {
++    r.congestion_recovery_start_time = None;
++
++    r.bbr_state.packet_conservation = false;
++    r.bbr_state.in_recovery = false;
++
++    per_ack::bbr_restore_cwnd(r);
++}
++
++// Congestion Control Hooks.
++//
++fn on_init(r: &mut Congestion) {
++    init::bbr_init(r);
++}
++
++fn on_packet_sent(
++    r: &mut Congestion, _sent_bytes: usize, bytes_in_flight: usize, now: Instant,
++) {
++    per_transmit::bbr_on_transmit(r, bytes_in_flight, now);
++}
++
++fn on_packets_acked(
++    r: &mut Congestion, bytes_in_flight: usize, packets: &mut Vec<Acked>,
++    now: Instant, _rtt_stats: &RttStats,
++) {
++    // Capture the last acked packet's send timestamp BEFORE draining `packets`.
++    // Reading `packets.last()` after `packets.drain(..)` was a dead-code bug
++    // in upstream BBRv1 that prevented `bbr_exit_recovery` from ever running.
++    let last_acked_time_sent = packets.last().map(|p| p.time_sent);
++
++    r.bbr_state.prior_bytes_in_flight = bytes_in_flight;
++
++    r.bbr_state.newly_acked_bytes =
++        packets.drain(..).fold(0, |acked_bytes, p| {
++            r.bbr_state.prior_bytes_in_flight =
++                r.bbr_state.prior_bytes_in_flight.saturating_sub(p.size);
++
++            per_ack::bbr_update_model_and_state(r, &p, bytes_in_flight, now);
++
++            acked_bytes + p.size
++        });
++
++    if let Some(time_sent) = last_acked_time_sent {
++        if !r.in_congestion_recovery(time_sent) && r.bbr_state.in_recovery {
++            // Upon exiting loss recovery.
++            bbr_exit_recovery(r);
++        }
++    }
++
++    per_ack::bbr_update_control_parameters(r, bytes_in_flight, now);
++
++    r.bbr_state.newly_lost_bytes = 0;
++    r.bbr_state.probe_lost_bytes = 0;
++}
++
++fn congestion_event(
++    r: &mut Congestion, bytes_in_flight: usize, lost_bytes: usize,
++    largest_lost_pkt: &Sent, now: Instant,
++) {
++    r.bbr_state.probe_lost_bytes =
++        r.bbr_state.probe_lost_bytes.saturating_add(lost_bytes);
++
++    // Micro-loss fast path for `bbr_turbo`: small random cross-ocean loss
++    // (< micro_loss_threshold AND <= 4 * MSS) does NOT lock into
++    // `packet_conservation` recovery mode, keeping cwnd >= 0.9 * target_cwnd.
++    if r.is_bbr_turbo && !r.bbr_state.in_recovery {
++        let loss_ratio = lost_bytes as f64 / bytes_in_flight.max(1) as f64;
++        if loss_ratio < r.bbr1_turbo_params.micro_loss_threshold &&
++            lost_bytes <= 4 * r.max_datagram_size
++        {
++            let target = per_ack::bbr_inflight(r, r.bbr_state.cwnd_gain)
++                .saturating_add(per_ack::bbr_extra_acked(r));
++            let floor = ((0.9 * target as f64) as usize)
++                .max(r.max_datagram_size * MINIMUM_WINDOW_PACKETS);
++            r.congestion_window =
++                r.congestion_window.saturating_sub(lost_bytes).max(floor);
++            r.bbr_state.newly_lost_bytes = 0;
++            return;
++        }
++    }
++
++    r.bbr_state.newly_lost_bytes = lost_bytes;
++
++    // Upon entering Fast Recovery.
++    if !r.in_congestion_recovery(largest_lost_pkt.time_sent) {
++        // Upon entering Fast Recovery.
++        bbr_enter_recovery(r, bytes_in_flight.saturating_sub(lost_bytes), now);
++    }
++}
++
++fn checkpoint(_r: &mut Congestion) {}
++
++fn rollback(_r: &mut Congestion) -> bool {
++    false
++}
++
++#[cfg(feature = "qlog")]
++fn state_str(r: &Congestion, _now: Instant) -> &'static str {
++    r.bbr_state.state.into()
++}
++
++fn debug_fmt(r: &Congestion, f: &mut std::fmt::Formatter) -> std::fmt::Result {
++    let bbr = &r.bbr_state;
++    let label = if r.is_bbr_turbo { "bbr_turbo" } else { "bbr" };
++
++    write!(
++        f,
++        "{label}={{ state={:?} btlbw={} rtprop={:?} pacing_rate={} pacing_gain={} cwnd_gain={} target_cwnd={} extra_acked={} send_quantum={} filled_pipe={} round_count={} }}",
++        bbr.state,
++        bbr.btlbw,
++        bbr.rtprop,
++        bbr.pacing_rate,
++        bbr.pacing_gain,
++        bbr.cwnd_gain,
++        bbr.target_cwnd,
++        per_ack::bbr_extra_acked(r),
++        r.send_quantum(),
++        bbr.filled_pipe,
++        bbr.round_count
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    use crate::packet;
++    use crate::ranges;
++    use crate::recovery::congestion::recovery::LegacyRecovery;
++    use crate::recovery::congestion::test_sender::TestSender;
++    use crate::recovery::HandshakeStatus;
++    use crate::recovery::RecoveryOps;
++    use crate::OnAckReceivedOutcome;
++
++    use smallvec::smallvec;
++
++    fn test_sender() -> TestSender {
++        TestSender::new(CongestionControlAlgorithm::BBR, false)
++    }
++
++    fn test_turbo_sender() -> TestSender {
++        TestSender::new(CongestionControlAlgorithm::BbrTurbo, false)
++    }
++
++    #[test]
++    fn bbr_init() {
++        let mut cfg = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
++        cfg.set_cc_algorithm(CongestionControlAlgorithm::BBR);
++
++        let r = LegacyRecovery::new(&cfg);
++
++        assert_eq!(
++            r.cwnd(),
++            r.max_datagram_size * cfg.initial_congestion_window_packets
++        );
++        assert_eq!(r.bytes_in_flight(), 0);
++        assert_eq!(r.congestion.bbr_state.state, BBRStateMachine::Startup);
++        // Native Bug #2 fix: rtprop uses Duration::MAX sentinel and pacing_rate > 0.
++        assert_eq!(r.congestion.bbr_state.rtprop, Duration::MAX);
++        assert!(r.congestion.bbr_state.pacing_rate > 0);
++        assert_eq!(r.congestion.bbr_state.pacing_gain, BBR_HIGH_GAIN);
++        assert_eq!(r.congestion.bbr_state.cwnd_gain, BBR_HIGH_GAIN);
++    }
++
++    #[test]
++    fn bbr_turbo_init_decoupled_gains() {
++        let mut cfg = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
++        cfg.set_cc_algorithm(CongestionControlAlgorithm::BbrTurbo);
++
++        let r = LegacyRecovery::new(&cfg);
++
++        assert_eq!(r.congestion.bbr_state.state, BBRStateMachine::Startup);
++        assert_eq!(r.congestion.bbr_state.rtprop, Duration::MAX);
++        assert!(r.congestion.bbr_state.pacing_rate > 0);
++        assert!((r.congestion.bbr_state.pacing_gain - 2.885).abs() < 1e-6);
++        assert!((r.congestion.bbr_state.cwnd_gain - 2.25).abs() < 1e-6);
++    }
++
++    #[test]
++    fn bbr_startup() {
++        let mut sender = test_sender();
++        let mss = sender.max_datagram_size;
++
++        let rtt = Duration::from_millis(50);
++        sender.update_rtt(rtt);
++        sender.advance_time(rtt);
++
++        // Send 5 packets.
++        for _ in 0..5 {
++            sender.send_packet(mss);
++        }
++
++        sender.advance_time(rtt);
++
++        let cwnd_prev = sender.congestion_window;
++
++        sender.ack_n_packets(5, mss);
++
++        assert_eq!(sender.bbr_state.state, BBRStateMachine::Startup);
++        assert_eq!(sender.congestion_window, cwnd_prev + mss * 5);
++        assert_eq!(sender.bytes_in_flight, 0);
++        assert_eq!(
++            sender.delivery_rate().to_bytes_per_second(),
++            ((mss * 5) as f64 / rtt.as_secs_f64()) as u64
++        );
++        assert_eq!(
++            sender.bbr_state.btlbw,
++            sender.delivery_rate().to_bytes_per_second()
++        );
++    }
++
++    #[test]
++    fn bbr_exit_recovery_restores_cwnd() {
++        let mut cfg = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
++        cfg.set_cc_algorithm(CongestionControlAlgorithm::BBR);
++
++        let mut r = LegacyRecovery::new(&cfg);
++        let t0 = Instant::now();
++        let mss = r.max_datagram_size;
++        let initial_cwnd = r.cwnd();
++
++        // Send packets 0..5 at t0.
++        for pn in 0..5 {
++            let pkt = Sent {
++                pkt_num: pn,
++                frames: smallvec![],
++                time_sent: t0,
++                time_acked: None,
++                time_lost: None,
++                size: mss,
++                ack_eliciting: true,
++                in_flight: true,
++                delivered: 0,
++                delivered_time: t0,
++                first_sent_time: t0,
++                is_app_limited: false,
++                tx_in_flight: 0,
++                lost: 0,
++                has_data: false,
++                is_pmtud_probe: false,
++            };
++            r.on_packet_sent(
++                pkt,
++                packet::Epoch::Application,
++                HandshakeStatus::default(),
++                t0,
++                "",
++            );
++        }
++
++        // Ack packets 2..5 at t1 => packets 0,1 declared lost => enters recovery,
++        // leaving no older unacked packets to trigger another loss later.
++        let t1 = t0 + Duration::from_millis(50);
++        let mut acked = ranges::RangeSet::default();
++        acked.insert(2..5);
++        let outcome = r
++            .on_ack_received(
++                &acked,
++                25,
++                packet::Epoch::Application,
++                HandshakeStatus::default(),
++                t1,
++                None,
++                "",
++            )
++            .unwrap();
++        assert_eq!(outcome.lost_packets, 2);
++        assert!(r.congestion.bbr_state.in_recovery);
++        assert!(r.cwnd() < initial_cwnd);
++
++        // Send a new packet 5 AFTER recovery start time.
++        let t2 = t1 + Duration::from_millis(10);
++        let pkt5 = Sent {
++            pkt_num: 5,
++            frames: smallvec![],
++            time_sent: t2,
++            time_acked: None,
++            time_lost: None,
++            size: mss,
++            ack_eliciting: true,
++            in_flight: true,
++            delivered: r.congestion.delivery_rate.delivered(),
++            delivered_time: t2,
++            first_sent_time: t2,
++            is_app_limited: false,
++            tx_in_flight: 0,
++            lost: 0,
++            has_data: false,
++            is_pmtud_probe: false,
++        };
++        r.on_packet_sent(
++            pkt5,
++            packet::Epoch::Application,
++            HandshakeStatus::default(),
++            t2,
++            "",
++        );
++
++        // Ack packet 5 => must trigger bbr_exit_recovery and restore prior_cwnd!
++        let t3 = t2 + Duration::from_millis(50);
++        let mut acked2 = ranges::RangeSet::default();
++        acked2.insert(5..6);
++        r.on_ack_received(
++            &acked2,
++            25,
++            packet::Epoch::Application,
++            HandshakeStatus::default(),
++            t3,
++            None,
++            "",
++        )
++        .unwrap();
++
++        assert!(!r.congestion.bbr_state.in_recovery);
++        assert!(!r.congestion.bbr_state.packet_conservation);
++        assert!(r.cwnd() >= initial_cwnd);
++    }
++
++    #[test]
++    fn bbr_turbo_micro_loss_fast_path_skips_packet_conservation() {
++        let mut cfg = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
++        cfg.set_cc_algorithm(CongestionControlAlgorithm::BbrTurbo);
++        let mut cc =
++            Congestion::from_config(&RecoveryConfig::from_config(&cfg));
++        let now = Instant::now();
++        let mss = cc.max_datagram_size;
++
++        // Simulate steady-state 300 Mbps @ 200ms RTT (BDP ~7.5 MiB).
++        cc.bbr_state.btlbw = 37_500_000;
++        cc.bbr_state.rtprop = Duration::from_millis(200);
++        cc.bbr_state.filled_pipe = true;
++        cc.bbr_state.state = BBRStateMachine::ProbeBW;
++        cc.bbr_state.cwnd_gain = 2.0;
++        let target = per_ack::bbr_inflight(&cc, 2.0);
++        cc.congestion_window = target;
++
++        let in_flight = 200 * mss; // 200 packets in flight
++        let lost_bytes = 2 * mss; // 1% loss (< 3% and <= 4 MSS)
++        let lost_pkt = crate::test_utils::helper_packet_sent(10, now, mss);
++
++        (cc.cc_ops.congestion_event)(
++            &mut cc,
++            in_flight,
++            lost_bytes,
++            &lost_pkt,
++            now,
++        );
++
++        assert!(!cc.bbr_state.in_recovery);
++        assert!(!cc.bbr_state.packet_conservation);
++        assert!(cc.congestion_window >= (0.9 * target as f64) as usize);
++
++        // Large loss (>= 3% or > 4 MSS) must enter full recovery.
++        let large_lost = 10 * mss;
++        (cc.cc_ops.congestion_event)(
++            &mut cc,
++            in_flight,
++            large_lost,
++            &lost_pkt,
++            now,
++        );
++        assert!(cc.bbr_state.in_recovery);
++        assert!(cc.bbr_state.packet_conservation);
++    }
++
++    #[test]
++    fn bbr_turbo_extra_acked_compensation_and_cap() {
++        let mut cfg = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
++        cfg.set_cc_algorithm(CongestionControlAlgorithm::BbrTurbo);
++        let mut cc =
++            Congestion::from_config(&RecoveryConfig::from_config(&cfg));
++        let t0 = Instant::now();
++
++        // 10 MB/s @ 100ms RTT => BDP = 1,000,000 bytes.
++        cc.bbr_state.btlbw = 10_000_000;
++        cc.bbr_state.rtprop = Duration::from_millis(100);
++        cc.bbr_state.ack_epoch_mstamp = t0;
++        cc.bbr_state.cwnd_gain = 2.0;
++
++        // Before filled_pipe, extra_acked must be 0 even after tracking starts.
++        // First ACK at t0 starts the epoch with 150,000B.
++        per_ack::bbr_update_ack_aggregation(&mut cc, 150_000, t0);
++        assert_eq!(per_ack::bbr_extra_acked(&cc), 0);
++
++        // Once filled_pipe is true, extra_acked compensates burst ACKs.
++        // 10ms later @ 10MB/s => expected_acked = 100,000B.
++        // Cumulative acked = 150,000 + 200,000 = 350,000B => extra = 250,000B.
++        cc.bbr_state.filled_pipe = true;
++        per_ack::bbr_update_ack_aggregation(
++            &mut cc,
++            200_000,
++            t0 + Duration::from_millis(10),
++        );
++        assert_eq!(per_ack::bbr_extra_acked(&cc), 250_000);
++
++        // Huge burst must be capped at 0.5 * BDP = 500,000B.
++        per_ack::bbr_update_ack_aggregation(
++            &mut cc,
++            2_000_000,
++            t0 + Duration::from_millis(15),
++        );
++        assert_eq!(per_ack::bbr_extra_acked(&cc), 500_000);
++    }
++
++    #[test]
++    fn bbr_turbo_smooth_probe_rtt_uses_half_bdp() {
++        let mut cfg = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
++        cfg.set_cc_algorithm(CongestionControlAlgorithm::BbrTurbo);
++        let mut cc =
++            Congestion::from_config(&RecoveryConfig::from_config(&cfg));
++
++        // 20 MB/s @ 200ms RTT => BDP = 4,000,000 bytes => 0.5*BDP = 2,000,000 bytes.
++        cc.bbr_state.btlbw = 20_000_000;
++        cc.bbr_state.rtprop = Duration::from_millis(200);
++        cc.bbr_state.state = BBRStateMachine::ProbeRTT;
++        cc.congestion_window = 8_000_000;
++
++        let probe_cwnd = per_ack::bbr_probe_rtt_cwnd(&cc);
++        assert_eq!(probe_cwnd, 2_000_000);
++        assert!(probe_cwnd > per_ack::bbr_min_pipe_cwnd(&cc));
++
++        // Pure BBRv1 still uses 4 * MSS.
++        let mut cfg_v1 = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
++        cfg_v1.set_cc_algorithm(CongestionControlAlgorithm::BBR);
++        let mut cc_v1 =
++            Congestion::from_config(&RecoveryConfig::from_config(&cfg_v1));
++        cc_v1.bbr_state.btlbw = 20_000_000;
++        cc_v1.bbr_state.rtprop = Duration::from_millis(200);
++        assert_eq!(
++            per_ack::bbr_probe_rtt_cwnd(&cc_v1),
++            per_ack::bbr_min_pipe_cwnd(&cc_v1)
++        );
++    }
++
++    #[test]
++    fn bbr_turbo_max_cwnd_bytes_soft_cap() {
++        let mut cfg = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
++        cfg.set_cc_algorithm(CongestionControlAlgorithm::BbrTurbo);
++        cfg.set_max_cwnd_bytes(16 * 1024 * 1024);
++
++        let mut sender = test_turbo_sender();
++        sender.max_cwnd_bytes = 16 * 1024 * 1024;
++        sender.bbr_state.btlbw = 100_000_000; // 800 Mbps
++        sender.bbr_state.rtprop = Duration::from_millis(200); // BDP = 20 MB
++        sender.bbr_state.filled_pipe = true;
++        sender.bbr_state.cwnd_gain = 2.0;
++
++        per_ack::bbr_update_control_parameters(&mut sender, 0, Instant::now());
++        assert!(sender.congestion_window <= 16 * 1024 * 1024);
++        assert!(sender.bbr_state.target_cwnd <= 16 * 1024 * 1024);
++    }
++
++    #[test]
++    fn bbr_drain() {
++        let mut cfg = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
++        cfg.set_cc_algorithm(CongestionControlAlgorithm::BBR);
++
++        let mut r = LegacyRecovery::new(&cfg);
++        let now = Instant::now();
++        let mss = r.max_datagram_size;
++
++        let mut pn = 0;
++
++        // Stop right before filled_pipe=true.
++        for _ in 0..3 {
++            let pkt = Sent {
++                pkt_num: pn,
++                frames: smallvec![],
++                time_sent: now,
++                time_acked: None,
++                time_lost: None,
++                size: mss,
++                ack_eliciting: true,
++                in_flight: true,
++                delivered: r.congestion.delivery_rate.delivered(),
++                delivered_time: now,
++                first_sent_time: now,
++                is_app_limited: false,
++                tx_in_flight: 0,
++                lost: 0,
++                has_data: false,
++                is_pmtud_probe: false,
++            };
++
++            r.on_packet_sent(
++                pkt,
++                packet::Epoch::Application,
++                HandshakeStatus::default(),
++                now,
++                "",
++            );
++
++            pn += 1;
++
++            let rtt = Duration::from_millis(50);
++            let now = now + rtt;
++
++            let mut acked = ranges::RangeSet::default();
++            acked.insert(0..pn);
++
++            assert_eq!(
++                r.on_ack_received(
++                    &acked,
++                    25,
++                    packet::Epoch::Application,
++                    HandshakeStatus::default(),
++                    now,
++                    None,
++                    "",
++                )
++                .unwrap(),
++                OnAckReceivedOutcome {
++                    lost_packets: 0,
++                    lost_bytes: 0,
++                    acked_bytes: mss,
++                    spurious_losses: 0,
++                },
++            );
++        }
++
++        for _ in 0..7 {
++            let pkt = Sent {
++                pkt_num: pn,
++                frames: smallvec![],
++                time_sent: now,
++                time_acked: None,
++                time_lost: None,
++                size: mss,
++                ack_eliciting: true,
++                in_flight: true,
++                delivered: r.congestion.delivery_rate.delivered(),
++                delivered_time: now,
++                first_sent_time: now,
++                is_app_limited: false,
++                tx_in_flight: 0,
++                lost: 0,
++                has_data: false,
++                is_pmtud_probe: false,
++            };
++
++            r.on_packet_sent(
++                pkt,
++                packet::Epoch::Application,
++                HandshakeStatus::default(),
++                now,
++                "",
++            );
++
++            pn += 1;
++        }
++
++        let rtt = Duration::from_millis(50);
++        let now = now + rtt;
++
++        let mut acked = ranges::RangeSet::default();
++
++        // We sent 7 packets, but ack only one, to stay in Drain state.
++        acked.insert(0..pn - 6);
++
++        assert_eq!(
++            r.on_ack_received(
++                &acked,
++                25,
++                packet::Epoch::Application,
++                HandshakeStatus::default(),
++                now,
++                None,
++                "",
++            )
++            .unwrap(),
++            OnAckReceivedOutcome {
++                lost_packets: 0,
++                lost_bytes: 0,
++                acked_bytes: mss,
++                spurious_losses: 0,
++            },
++        );
++
++        // Now we are in Drain state.
++        assert!(r.congestion.bbr_state.filled_pipe);
++        assert_eq!(r.congestion.bbr_state.state, BBRStateMachine::Drain);
++        assert!(r.congestion.bbr_state.pacing_gain < 1.0);
++    }
++
++    #[test]
++    fn bbr_probe_bw() {
++        let mut cfg = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
++        cfg.set_cc_algorithm(CongestionControlAlgorithm::BBR);
++
++        let mut r = LegacyRecovery::new(&cfg);
++        let now = Instant::now();
++        let mss = r.max_datagram_size;
++
++        for (pn, _) in (0..4).enumerate() {
++            let pkt = Sent {
++                pkt_num: pn as u64,
++                frames: smallvec![],
++                time_sent: now,
++                time_acked: None,
++                time_lost: None,
++                size: mss,
++                ack_eliciting: true,
++                in_flight: true,
++                delivered: r.congestion.delivery_rate.delivered(),
++                delivered_time: now,
++                first_sent_time: now,
++                is_app_limited: false,
++                tx_in_flight: 0,
++                lost: 0,
++                has_data: false,
++                is_pmtud_probe: false,
++            };
++
++            r.on_packet_sent(
++                pkt,
++                packet::Epoch::Application,
++                HandshakeStatus::default(),
++                now,
++                "",
++            );
++
++            let rtt = Duration::from_millis(50);
++            let now = now + rtt;
++
++            let mut acked = ranges::RangeSet::default();
++            acked.insert(0..pn as u64 + 1);
++
++            assert_eq!(
++                r.on_ack_received(
++                    &acked,
++                    25,
++                    packet::Epoch::Application,
++                    HandshakeStatus::default(),
++                    now,
++                    None,
++                    "",
++                )
++                .unwrap(),
++                OnAckReceivedOutcome {
++                    lost_packets: 0,
++                    lost_bytes: 0,
++                    acked_bytes: mss,
++                    spurious_losses: 0,
++                },
++            );
++        }
++
++        assert!(r.congestion.bbr_state.filled_pipe);
++        assert_eq!(r.congestion.bbr_state.state, BBRStateMachine::ProbeBW);
++        assert!(r.congestion.bbr_state.pacing_gain >= 1.0);
++    }
++
++    #[test]
++    fn bbr_probe_rtt() {
++        let mut cfg = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
++        cfg.set_cc_algorithm(CongestionControlAlgorithm::BBR);
++
++        let mut r = LegacyRecovery::new(&cfg);
++        let now = Instant::now();
++        let mss = r.max_datagram_size;
++
++        let mut pn = 0;
++
++        for _ in 0..4 {
++            let pkt = Sent {
++                pkt_num: pn,
++                frames: smallvec![],
++                time_sent: now,
++                time_acked: None,
++                time_lost: None,
++                size: mss,
++                ack_eliciting: true,
++                in_flight: true,
++                delivered: r.congestion.delivery_rate.delivered(),
++                delivered_time: now,
++                first_sent_time: now,
++                is_app_limited: false,
++                tx_in_flight: 0,
++                lost: 0,
++                has_data: false,
++                is_pmtud_probe: false,
++            };
++
++            r.on_packet_sent(
++                pkt,
++                packet::Epoch::Application,
++                HandshakeStatus::default(),
++                now,
++                "",
++            );
++
++            pn += 1;
++
++            let rtt = Duration::from_millis(50);
++            let now = now + rtt;
++
++            let mut acked = ranges::RangeSet::default();
++            acked.insert(0..pn);
++
++            assert_eq!(
++                r.on_ack_received(
++                    &acked,
++                    25,
++                    packet::Epoch::Application,
++                    HandshakeStatus::default(),
++                    now,
++                    None,
++                    "",
++                )
++                .unwrap(),
++                OnAckReceivedOutcome {
++                    lost_packets: 0,
++                    lost_bytes: 0,
++                    acked_bytes: mss,
++                    spurious_losses: 0,
++                },
++            );
++        }
++
++        assert_eq!(r.congestion.bbr_state.state, BBRStateMachine::ProbeBW);
++
++        // After RTPROP_FILTER_LEN (10s), switch to ProbeRTT.
++        let now = now + RTPROP_FILTER_LEN;
++
++        let pkt = Sent {
++            pkt_num: pn,
++            frames: smallvec![],
++            time_sent: now,
++            time_acked: None,
++            time_lost: None,
++            size: mss,
++            ack_eliciting: true,
++            in_flight: true,
++            delivered: r.congestion.delivery_rate.delivered(),
++            delivered_time: now,
++            first_sent_time: now,
++            is_app_limited: false,
++            tx_in_flight: 0,
++            lost: 0,
++            has_data: false,
++            is_pmtud_probe: false,
++        };
++
++        r.on_packet_sent(
++            pkt,
++            packet::Epoch::Application,
++            HandshakeStatus::default(),
++            now,
++            "",
++        );
++
++        pn += 1;
++
++        let rtt = Duration::from_millis(100);
++        let now = now + rtt;
++
++        let mut acked = ranges::RangeSet::default();
++        acked.insert(0..pn);
++
++        assert_eq!(
++            r.on_ack_received(
++                &acked,
++                25,
++                packet::Epoch::Application,
++                HandshakeStatus::default(),
++                now,
++                None,
++                "",
++            )
++            .unwrap(),
++            OnAckReceivedOutcome {
++                lost_packets: 0,
++                lost_bytes: 0,
++                acked_bytes: mss,
++                spurious_losses: 0,
++            },
++        );
++
++        assert_eq!(r.congestion.bbr_state.state, BBRStateMachine::ProbeRTT);
++        assert_eq!(r.congestion.bbr_state.pacing_gain, 1.0);
++    }
++}
++
++mod init;
++mod pacing;
++mod per_ack;
++mod per_transmit;
+diff --git a/quiche/src/recovery/congestion/bbr/pacing.rs b/quiche/src/recovery/congestion/bbr/pacing.rs
+new file mode 100644
+index 0000000..a737913
+--- /dev/null
++++ b/quiche/src/recovery/congestion/bbr/pacing.rs
+@@ -0,0 +1,43 @@
++// Copyright (C) 2022, Cloudflare, Inc.
++// All rights reserved.
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are
++// met:
++//
++//     * Redistributions of source code must retain the above copyright notice,
++//       this list of conditions and the following disclaimer.
++//
++//     * Redistributions in binary form must reproduce the above copyright
++//       notice, this list of conditions and the following disclaimer in the
++//       documentation and/or other materials provided with the distribution.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
++// IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++// THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++// PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
++// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
++// LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
++// NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++// SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++use super::Congestion;
++
++// BBR Transmit Packet Pacing Functions
++//
++
++// 4.2.1. Pacing Rate
++pub fn bbr_set_pacing_rate_with_gain(r: &mut Congestion, pacing_gain: f64) {
++    let rate = (pacing_gain * r.bbr_state.btlbw as f64) as u64;
++
++    if r.bbr_state.filled_pipe || rate > r.bbr_state.pacing_rate {
++        r.bbr_state.pacing_rate = rate;
++    }
++}
++
++pub fn bbr_set_pacing_rate(r: &mut Congestion) {
++    bbr_set_pacing_rate_with_gain(r, r.bbr_state.pacing_gain);
++}
+diff --git a/quiche/src/recovery/congestion/bbr/per_ack.rs b/quiche/src/recovery/congestion/bbr/per_ack.rs
+new file mode 100644
+index 0000000..14781fc
+--- /dev/null
++++ b/quiche/src/recovery/congestion/bbr/per_ack.rs
+@@ -0,0 +1,568 @@
++// Copyright (C) 2022, Cloudflare, Inc.
++// All rights reserved.
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are
++// met:
++//
++//     * Redistributions of source code must retain the above copyright notice,
++//       this list of conditions and the following disclaimer.
++//
++//     * Redistributions in binary form must reproduce the above copyright
++//       notice, this list of conditions and the following disclaimer in the
++//       documentation and/or other materials provided with the distribution.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
++// IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++// THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++// PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
++// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
++// LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
++// NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++// SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++use std::cmp;
++
++use super::*;
++use crate::rand;
++use crate::recovery::MINIMUM_WINDOW_PACKETS;
++
++/// 1.2Mbps in bytes/sec
++const PACING_RATE_1_2MBPS: u64 = 1200 * 1000 / 8;
++
++/// 24Mbps in bytes/sec
++const PACING_RATE_24MBPS: u64 = 24 * 1000 * 1000 / 8;
++
++/// Window length (in packet-timed round trips) for each ExtraAcked slot.
++const EXTRA_ACKED_WIN_RTTS: u64 = 5;
++
++/// The minimal cwnd value BBR tries to target, in bytes
++#[inline]
++pub fn bbr_min_pipe_cwnd(r: &Congestion) -> usize {
++    BBR_MIN_PIPE_CWND_PKTS * r.max_datagram_size
++}
++
++/// Estimated BDP in bytes (`btlbw * rtprop`), or 0.0 when `rtprop` is unknown.
++#[inline]
++pub fn bbr_estimated_bdp(r: &Congestion) -> f64 {
++    if r.bbr_state.rtprop == Duration::MAX {
++        return 0.0;
++    }
++    r.bbr_state.btlbw as f64 * r.bbr_state.rtprop.as_secs_f64()
++}
++
++/// Target cwnd used during ProbeRTT.
++///
++/// Pure BBRv1 drops to `4 * MSS`; `bbr_turbo` smoothly scales down to
++/// `max(probe_rtt_bdp_fraction * BDP, 4 * MSS)` to avoid 10-second stalls.
++#[inline]
++pub fn bbr_probe_rtt_cwnd(r: &Congestion) -> usize {
++    let min_pipe = bbr_min_pipe_cwnd(r);
++    if !r.is_bbr_turbo || r.bbr_state.rtprop == Duration::MAX {
++        return min_pipe;
++    }
++
++    let bdp = bbr_estimated_bdp(r);
++    let frac = r.bbr1_turbo_params.probe_rtt_bdp_fraction.clamp(0.1, 1.0);
++    ((frac * bdp) as usize).max(min_pipe)
++}
++
++#[inline]
++fn rtprop_filter_len(r: &Congestion) -> Duration {
++    if r.is_bbr_turbo && r.bbr1_turbo_params.probe_rtt_interval_ms > 0 {
++        Duration::from_millis(r.bbr1_turbo_params.probe_rtt_interval_ms)
++    } else {
++        RTPROP_FILTER_LEN
++    }
++}
++
++#[inline]
++fn effective_max_cwnd_bytes(r: &Congestion) -> usize {
++    if r.bbr1_turbo_params.max_cwnd_bytes > 0 {
++        r.bbr1_turbo_params.max_cwnd_bytes
++    } else {
++        r.max_cwnd_bytes
++    }
++}
++
++// BBR Functions when ACK is received.
++//
++pub fn bbr_update_model_and_state(
++    r: &mut Congestion, packet: &Acked, bytes_in_flight: usize, now: Instant,
++) {
++    bbr_update_btlbw(r, packet, bytes_in_flight);
++    bbr_check_cycle_phase(r, now);
++    bbr_check_full_pipe(r);
++    bbr_check_drain(r, bytes_in_flight, now);
++    bbr_update_rtprop(r, now);
++    bbr_check_probe_rtt(r, bytes_in_flight, now);
++}
++
++pub fn bbr_update_control_parameters(
++    r: &mut Congestion, bytes_in_flight: usize, now: Instant,
++) {
++    pacing::bbr_set_pacing_rate(r);
++    bbr_set_send_quantum(r);
++
++    if r.is_bbr_turbo && r.bbr1_turbo_params.enable_extra_acked {
++        bbr_update_ack_aggregation(r, r.bbr_state.newly_acked_bytes, now);
++    }
++
++    bbr_set_cwnd(r, bytes_in_flight);
++}
++
++/// Track ACK aggregation bursts using a 2-slot 5-RTT windowed maximum.
++///
++/// Mirrors Linux `bbr_update_ack_aggregation()` with zero heap allocation.
++pub fn bbr_update_ack_aggregation(
++    r: &mut Congestion, newly_acked_bytes: usize, now: Instant,
++) {
++    let btlbw = r.bbr_state.btlbw;
++    let rtprop = r.bbr_state.rtprop;
++    if btlbw == 0 || rtprop == Duration::MAX || newly_acked_bytes == 0 {
++        return;
++    }
++
++    let bbr = &mut r.bbr_state;
++
++    if bbr.round_start {
++        bbr.extra_acked_win_rtts = bbr.extra_acked_win_rtts.saturating_add(1);
++        if bbr.extra_acked_win_rtts >= EXTRA_ACKED_WIN_RTTS {
++            bbr.extra_acked_win_rtts = 0;
++            bbr.extra_acked_idx = (bbr.extra_acked_idx + 1) % 2;
++            bbr.extra_acked[bbr.extra_acked_idx] = 0;
++        }
++    }
++
++    let epoch_elapsed = now.saturating_duration_since(bbr.ack_epoch_mstamp);
++    let mut expected_acked = (btlbw as f64 * epoch_elapsed.as_secs_f64()) as usize;
++
++    // Start a new aggregation epoch if delivery caught up or elapsed > rtprop.
++    if bbr.ack_epoch_acked <= expected_acked || epoch_elapsed > rtprop {
++        bbr.ack_epoch_mstamp = now;
++        bbr.ack_epoch_acked = 0;
++        expected_acked = 0;
++    }
++
++    bbr.ack_epoch_acked = bbr.ack_epoch_acked.saturating_add(newly_acked_bytes);
++    let extra = bbr.ack_epoch_acked.saturating_sub(expected_acked);
++
++    if extra > bbr.extra_acked[bbr.extra_acked_idx] {
++        bbr.extra_acked[bbr.extra_acked_idx] = extra;
++    }
++}
++
++/// Capped `extra_acked` compensation active only after `filled_pipe`.
++pub fn bbr_extra_acked(r: &Congestion) -> usize {
++    if !r.is_bbr_turbo ||
++        !r.bbr1_turbo_params.enable_extra_acked ||
++        !r.bbr_state.filled_pipe ||
++        r.bbr_state.rtprop == Duration::MAX
++    {
++        return 0;
++    }
++
++    let max_extra = r.bbr_state.extra_acked[0].max(r.bbr_state.extra_acked[1]);
++    let bdp = bbr_estimated_bdp(r);
++    let ratio = r.bbr1_turbo_params.extra_acked_max_bdp_ratio.max(0.0);
++    let cap = (bdp * ratio) as usize;
++    max_extra.min(cap)
++}
++
++// BBR Functions while processing ACKs.
++//
++
++// 4.1.1.5.  Updating the BBR.BtlBw Max Filter
++fn bbr_update_btlbw(
++    r: &mut Congestion, packet: &Acked, _bytes_in_flight: usize,
++) {
++    bbr_update_round(r, packet);
++
++    let mut sample_bw = r.delivery_rate().to_bytes_per_second();
++    if r.is_bbr_turbo && r.bbr1_turbo_params.bandwidth_ceiling_mbps > 0 {
++        let ceiling_bps =
++            r.bbr1_turbo_params.bandwidth_ceiling_mbps * 1_000_000 / 8;
++        sample_bw = sample_bw.min(ceiling_bps);
++    }
++
++    if sample_bw >= r.bbr_state.btlbw || !r.delivery_rate.sample_is_app_limited()
++    {
++        // Since minmax filter is based on time,
++        // start_time + (round_count as seconds) is used instead.
++        r.bbr_state.btlbw = r.bbr_state.btlbwfilter.running_max(
++            BTLBW_FILTER_LEN,
++            r.bbr_state.start_time + Duration::from_secs(r.bbr_state.round_count),
++            sample_bw,
++        );
++    }
++}
++
++// 4.1.1.3 Tracking Time for the BBR.BtlBw Max Filter
++fn bbr_update_round(r: &mut Congestion, packet: &Acked) {
++    let bbr = &mut r.bbr_state;
++
++    if packet.delivered >= bbr.next_round_delivered {
++        bbr.next_round_delivered = r.delivery_rate.delivered();
++        bbr.round_count += 1;
++        bbr.round_start = true;
++        bbr.packet_conservation = false;
++    } else {
++        bbr.round_start = false;
++    }
++}
++
++// 4.1.2.3. Updating the BBR.RTprop Min Filter
++fn bbr_update_rtprop(r: &mut Congestion, now: Instant) {
++    let filter_len = rtprop_filter_len(r);
++    let bbr = &mut r.bbr_state;
++    let rs_rtt = r.delivery_rate.sample_rtt();
++
++    bbr.rtprop_expired = now > bbr.rtprop_stamp + filter_len;
++
++    if !rs_rtt.is_zero() && (rs_rtt <= bbr.rtprop || bbr.rtprop_expired) {
++        bbr.rtprop = rs_rtt;
++        bbr.rtprop_stamp = now;
++    }
++}
++
++// 4.2.2 Send Quantum
++fn bbr_set_send_quantum(r: &mut Congestion) {
++    let rate = r.bbr_state.pacing_rate;
++
++    r.send_quantum = match rate {
++        rate if rate < PACING_RATE_1_2MBPS => r.max_datagram_size,
++
++        rate if rate < PACING_RATE_24MBPS => 2 * r.max_datagram_size,
++
++        _ => cmp::min((rate / 1000_u64) as usize, 64 * 1024),
++    }
++}
++
++// 4.2.3.2 Target cwnd
++pub fn bbr_inflight(r: &Congestion, gain: f64) -> usize {
++    let bbr = &r.bbr_state;
++
++    if bbr.rtprop == Duration::MAX {
++        return r.max_datagram_size * r.initial_congestion_window_packets;
++    }
++
++    let quanta = 3 * r.send_quantum;
++    let estimated_bdp = bbr.btlbw as f64 * bbr.rtprop.as_secs_f64();
++
++    (gain * estimated_bdp) as usize + quanta
++}
++
++fn bbr_update_target_cwnd(r: &mut Congestion) {
++    let mut target =
++        bbr_inflight(r, r.bbr_state.cwnd_gain).saturating_add(bbr_extra_acked(r));
++    let max_cwnd = effective_max_cwnd_bytes(r);
++    if max_cwnd > 0 {
++        target = target.min(max_cwnd.max(bbr_min_pipe_cwnd(r)));
++    }
++    r.bbr_state.target_cwnd = target;
++}
++
++// 4.2.3.4 Modulating cwnd in Loss Recovery
++pub fn bbr_save_cwnd(r: &mut Congestion) -> usize {
++    if !r.bbr_state.in_recovery && r.bbr_state.state != BBRStateMachine::ProbeRTT
++    {
++        r.congestion_window
++    } else {
++        r.congestion_window.max(r.bbr_state.prior_cwnd)
++    }
++}
++
++pub fn bbr_restore_cwnd(r: &mut Congestion) {
++    r.congestion_window = r.congestion_window.max(r.bbr_state.prior_cwnd);
++}
++
++fn bbr_modulate_cwnd_for_recovery(r: &mut Congestion, bytes_in_flight: usize) {
++    let acked_bytes = r.bbr_state.newly_acked_bytes;
++    let lost_bytes = r.bbr_state.newly_lost_bytes;
++
++    if lost_bytes > 0 {
++        // QUIC minimum cwnd is 2 x MSS.
++        r.congestion_window = r
++            .congestion_window
++            .saturating_sub(lost_bytes)
++            .max(r.max_datagram_size * MINIMUM_WINDOW_PACKETS);
++    }
++
++    if r.bbr_state.packet_conservation {
++        r.congestion_window =
++            r.congestion_window.max(bytes_in_flight + acked_bytes);
++    }
++}
++
++// 4.2.3.5 Modulating cwnd in ProbeRTT
++fn bbr_modulate_cwnd_for_probe_rtt(r: &mut Congestion) {
++    if r.bbr_state.state == BBRStateMachine::ProbeRTT {
++        let target = bbr_probe_rtt_cwnd(r);
++        r.congestion_window = r.congestion_window.min(target);
++    }
++}
++
++// 4.2.3.6 Core cwnd Adjustment Mechanism
++fn bbr_set_cwnd(r: &mut Congestion, bytes_in_flight: usize) {
++    let acked_bytes = r.bbr_state.newly_acked_bytes;
++
++    bbr_update_target_cwnd(r);
++    bbr_modulate_cwnd_for_recovery(r, bytes_in_flight);
++
++    if !r.bbr_state.packet_conservation {
++        if r.bbr_state.filled_pipe {
++            r.congestion_window = cmp::min(
++                r.congestion_window + acked_bytes,
++                r.bbr_state.target_cwnd,
++            );
++        } else if r.congestion_window < r.bbr_state.target_cwnd ||
++            r.delivery_rate.delivered() <
++                (r.max_datagram_size * r.initial_congestion_window_packets) as u64
++        {
++            r.congestion_window += acked_bytes;
++        }
++
++        r.congestion_window = r.congestion_window.max(bbr_min_pipe_cwnd(r));
++    }
++
++    bbr_modulate_cwnd_for_probe_rtt(r);
++
++    let max_cwnd = effective_max_cwnd_bytes(r);
++    if max_cwnd > 0 {
++        r.congestion_window =
++            r.congestion_window.min(max_cwnd.max(bbr_min_pipe_cwnd(r)));
++    }
++}
++
++// 4.3.2.2.  Estimating When Startup has Filled the Pipe
++fn bbr_check_full_pipe(r: &mut Congestion) {
++    // No need to check for a full pipe now.
++    if r.bbr_state.filled_pipe ||
++        !r.bbr_state.round_start ||
++        r.delivery_rate.sample_is_app_limited()
++    {
++        return;
++    }
++
++    // BBR.BtlBw still growing?
++    if r.bbr_state.btlbw >=
++        (r.bbr_state.full_bw as f64 * BTLBW_GROWTH_TARGET) as u64
++    {
++        // record new baseline level
++        r.bbr_state.full_bw = r.bbr_state.btlbw;
++        r.bbr_state.full_bw_count = 0;
++        return;
++    }
++
++    // another round w/o much growth
++    r.bbr_state.full_bw_count += 1;
++
++    if r.bbr_state.full_bw_count >= 3 {
++        r.bbr_state.filled_pipe = true;
++    }
++}
++
++// 4.3.3.  Drain
++fn bbr_enter_drain(r: &mut Congestion) {
++    let is_turbo = r.is_bbr_turbo;
++    let turbo_cwnd_gain = r.bbr1_turbo_params.startup_cwnd_gain;
++    let bbr = &mut r.bbr_state;
++
++    bbr.state = BBRStateMachine::Drain;
++
++    // pace slowly
++    bbr.pacing_gain = if is_turbo {
++        1.0 / BBR_TURBO_STARTUP_PACING_GAIN
++    } else {
++        1.0 / BBR_HIGH_GAIN
++    };
++
++    // maintain cwnd
++    bbr.cwnd_gain = if is_turbo {
++        turbo_cwnd_gain
++    } else {
++        BBR_HIGH_GAIN
++    };
++}
++
++fn bbr_check_drain(r: &mut Congestion, bytes_in_flight: usize, now: Instant) {
++    if r.bbr_state.state == BBRStateMachine::Startup && r.bbr_state.filled_pipe {
++        bbr_enter_drain(r);
++    }
++
++    if r.bbr_state.state == BBRStateMachine::Drain &&
++        bbr_bytes_in_net(r, bytes_in_flight, now) <= bbr_inflight(r, 1.0)
++    {
++        // we estimate queue is drained
++        bbr_enter_probe_bw(r, now);
++    }
++}
++
++/// Estimates the number of bytes "in the network".
++///
++/// Legacy pacer was removed in quiche 0.24+; without a legacy pacer active,
++/// the in-flight byte count directly reflects bytes in the network.
++#[inline]
++fn bbr_bytes_in_net(_r: &Congestion, in_flight: usize, _now: Instant) -> usize {
++    in_flight
++}
++
++#[inline]
++fn probe_bw_cycle_len(r: &Congestion) -> usize {
++    if r.is_bbr_turbo {
++        BBR_TURBO_GAIN_CYCLE_LEN
++    } else {
++        BBR_GAIN_CYCLE_LEN
++    }
++}
++
++#[inline]
++fn probe_bw_pacing_gain(r: &Congestion, idx: usize) -> f64 {
++    if r.is_bbr_turbo {
++        match idx {
++            0 => 1.25,
++            1 => r.bbr1_turbo_params.probe_bw_drain_gain,
++            _ => 1.0,
++        }
++    } else {
++        PACING_GAIN_CYCLE[idx]
++    }
++}
++
++// 4.3.4.3.  Gain Cycling Algorithm
++fn bbr_enter_probe_bw(r: &mut Congestion, now: Instant) {
++    let cycle_len = probe_bw_cycle_len(r);
++    let bbr = &mut r.bbr_state;
++
++    bbr.state = BBRStateMachine::ProbeBW;
++    bbr.pacing_gain = 1.0;
++    bbr.cwnd_gain = 2.0;
++
++    // Pick a random starting index avoiding index 1 (drain phase).
++    bbr.cycle_index = cycle_len -
++        1 -
++        (rand::rand_u64_uniform(cycle_len as u64 - 1) as usize);
++
++    bbr_advance_cycle_phase(r, now);
++}
++
++fn bbr_check_cycle_phase(r: &mut Congestion, now: Instant) {
++    if r.bbr_state.state == BBRStateMachine::ProbeBW &&
++        bbr_is_next_cycle_phase(r, now)
++    {
++        bbr_advance_cycle_phase(r, now);
++    }
++}
++
++fn bbr_advance_cycle_phase(r: &mut Congestion, now: Instant) {
++    let cycle_len = probe_bw_cycle_len(r);
++    let next_index = (r.bbr_state.cycle_index + 1) % cycle_len;
++    let next_gain = probe_bw_pacing_gain(r, next_index);
++
++    let bbr = &mut r.bbr_state;
++    bbr.cycle_stamp = now;
++    bbr.cycle_index = next_index;
++    bbr.pacing_gain = next_gain;
++}
++
++fn bbr_is_next_cycle_phase(r: &mut Congestion, now: Instant) -> bool {
++    let bbr = &r.bbr_state;
++    let lost_bytes = if r.is_bbr_turbo {
++        bbr.probe_lost_bytes
++    } else {
++        bbr.newly_lost_bytes
++    };
++    let pacing_gain = bbr.pacing_gain;
++
++    let is_full_length = now.saturating_duration_since(bbr.cycle_stamp) > bbr.rtprop;
++
++    let prior_in_flight = bbr_bytes_in_net(r, bbr.prior_bytes_in_flight, now);
++
++    // pacing_gain == 1.0
++    if (pacing_gain - 1.0).abs() < f64::EPSILON {
++        return is_full_length;
++    }
++
++    if pacing_gain > 1.0 {
++        let loss_trigger = if r.is_bbr_turbo {
++            let threshold_bytes = (prior_in_flight as f64 *
++                r.bbr1_turbo_params.micro_loss_threshold) as usize;
++            lost_bytes > threshold_bytes
++        } else {
++            lost_bytes > 0
++        };
++
++        return is_full_length &&
++            (loss_trigger || prior_in_flight >= bbr_inflight(r, pacing_gain));
++    }
++
++    is_full_length || prior_in_flight <= bbr_inflight(r, 1.0)
++}
++
++// 4.3.5.  ProbeRTT
++fn bbr_check_probe_rtt(r: &mut Congestion, bytes_in_flight: usize, now: Instant) {
++    if r.bbr_state.state != BBRStateMachine::ProbeRTT &&
++        r.bbr_state.rtprop_expired &&
++        !r.bbr_state.idle_restart
++    {
++        bbr_enter_probe_rtt(r);
++
++        r.bbr_state.prior_cwnd = bbr_save_cwnd(r);
++        r.bbr_state.probe_rtt_done_stamp = None;
++    }
++
++    if r.bbr_state.state == BBRStateMachine::ProbeRTT {
++        bbr_handle_probe_rtt(r, bytes_in_flight, now);
++    }
++
++    r.bbr_state.idle_restart = false;
++}
++
++fn bbr_enter_probe_rtt(r: &mut Congestion) {
++    let bbr = &mut r.bbr_state;
++
++    bbr.state = BBRStateMachine::ProbeRTT;
++    bbr.pacing_gain = 1.0;
++    bbr.cwnd_gain = 1.0;
++}
++
++fn bbr_handle_probe_rtt(
++    r: &mut Congestion, bytes_in_flight: usize, now: Instant,
++) {
++    // Ignore low rate samples during ProbeRTT.
++    r.delivery_rate.update_app_limited(true);
++
++    if let Some(probe_rtt_done_stamp) = r.bbr_state.probe_rtt_done_stamp {
++        if r.bbr_state.round_start {
++            r.bbr_state.probe_rtt_round_done = true;
++        }
++
++        if r.bbr_state.probe_rtt_round_done && now > probe_rtt_done_stamp {
++            r.bbr_state.rtprop_stamp = now;
++
++            bbr_restore_cwnd(r);
++            bbr_exit_probe_rtt(r, now);
++        }
++    } else if bytes_in_flight <= bbr_probe_rtt_cwnd(r) {
++        let hold_duration =
++            if r.is_bbr_turbo && r.bbr_state.rtprop != Duration::MAX {
++                PROBE_RTT_DURATION.min(r.bbr_state.rtprop)
++            } else {
++                PROBE_RTT_DURATION
++            };
++        r.bbr_state.probe_rtt_done_stamp = Some(now + hold_duration);
++        r.bbr_state.probe_rtt_round_done = false;
++        r.bbr_state.next_round_delivered = r.delivery_rate.delivered();
++    }
++}
++
++fn bbr_exit_probe_rtt(r: &mut Congestion, now: Instant) {
++    if r.bbr_state.filled_pipe {
++        bbr_enter_probe_bw(r, now);
++    } else {
++        init::bbr_enter_startup(r);
++    }
++}
+diff --git a/quiche/src/recovery/congestion/bbr/per_transmit.rs b/quiche/src/recovery/congestion/bbr/per_transmit.rs
+new file mode 100644
+index 0000000..d99c5ef
+--- /dev/null
++++ b/quiche/src/recovery/congestion/bbr/per_transmit.rs
+@@ -0,0 +1,55 @@
++// Copyright (C) 2022, Cloudflare, Inc.
++// All rights reserved.
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are
++// met:
++//
++//     * Redistributions of source code must retain the above copyright notice,
++//       this list of conditions and the following disclaimer.
++//
++//     * Redistributions in binary form must reproduce the above copyright
++//       notice, this list of conditions and the following disclaimer in the
++//       documentation and/or other materials provided with the distribution.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
++// IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++// THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++// PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
++// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
++// LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
++// NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++// SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++use super::*;
++
++// BBR Functions when transmitting packets.
++//
++pub fn bbr_on_transmit(r: &mut Congestion, bytes_in_flight: usize, now: Instant) {
++    bbr_handle_restart_from_idle(r, bytes_in_flight, now);
++}
++
++// 4.3.4.4.  Restarting From Idle
++fn bbr_handle_restart_from_idle(
++    r: &mut Congestion, bytes_in_flight: usize, now: Instant,
++) {
++    if bytes_in_flight == 0 {
++        // In bbr_turbo, defer ProbeRTT when coming out of an idle period so
++        // fresh bursts do not immediately drop cwnd for ProbeRTT.
++        if r.is_bbr_turbo {
++            r.bbr_state.rtprop_stamp = now;
++            r.bbr_state.rtprop_expired = false;
++        }
++
++        if r.delivery_rate.app_limited() {
++            r.bbr_state.idle_restart = true;
++
++            if r.bbr_state.state == BBRStateMachine::ProbeBW {
++                pacing::bbr_set_pacing_rate_with_gain(r, 1.0);
++            }
++        }
++    }
++}
+diff --git a/quiche/src/recovery/congestion/delivery_rate.rs b/quiche/src/recovery/congestion/delivery_rate.rs
+index c1a008e..5bad1cb 100644
+--- a/quiche/src/recovery/congestion/delivery_rate.rs
++++ b/quiche/src/recovery/congestion/delivery_rate.rs
+@@ -187,7 +187,6 @@ impl Rate {
+         self.end_of_app_limited != 0
+     }
+ 
+-    #[cfg(test)]
+     pub fn delivered(&self) -> u64 {
+         self.delivered
+     }
+@@ -196,7 +195,10 @@ impl Rate {
+         self.rate_sample.bandwidth
+     }
+ 
+-    #[cfg(test)]
++    pub fn sample_rtt(&self) -> Duration {
++        self.rate_sample.rtt
++    }
++
+     pub fn sample_is_app_limited(&self) -> bool {
+         self.rate_sample.is_app_limited
+     }
+diff --git a/quiche/src/recovery/congestion/mod.rs b/quiche/src/recovery/congestion/mod.rs
+index 5ca7bea..f0d2ff3 100644
+--- a/quiche/src/recovery/congestion/mod.rs
++++ b/quiche/src/recovery/congestion/mod.rs
+@@ -24,10 +24,12 @@
+ // NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ // SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ 
++use std::time::Duration;
+ use std::time::Instant;
+ 
+ use self::recovery::Acked;
+ use super::bandwidth::Bandwidth;
++use super::Bbr1TurboParams;
+ use super::RecoveryConfig;
+ use super::Sent;
+ use crate::recovery::rtt;
+@@ -86,6 +88,16 @@ pub struct Congestion {
+ 
+     cubic_state: cubic::State,
+ 
++    pub(crate) bbr_state: bbr::State,
++
++    pub(crate) bbr1_turbo_params: Bbr1TurboParams,
++
++    pub(crate) is_bbr_turbo: bool,
++
++    pub(crate) initial_rtt: Duration,
++
++    pub(crate) max_cwnd_bytes: usize,
++
+     // HyStart++.
+     pub(crate) hystart: hystart::Hystart,
+ 
+@@ -144,6 +156,19 @@ impl Congestion {
+ 
+             cubic_state: cubic::State::default(),
+ 
++            bbr_state: bbr::State::new(),
++
++            bbr1_turbo_params: recovery_config
++                .custom_bbr1_turbo_params
++                .unwrap_or_default(),
++
++            is_bbr_turbo: recovery_config.cc_algorithm ==
++                CongestionControlAlgorithm::BbrTurbo,
++
++            initial_rtt: recovery_config.initial_rtt,
++
++            max_cwnd_bytes: recovery_config.max_cwnd_bytes,
++
+             app_limited: false,
+ 
+             lost_count: 0,
+@@ -326,11 +351,13 @@ impl From<CongestionControlAlgorithm> for &'static CongestionControlOps {
+         match algo {
+             CongestionControlAlgorithm::Reno => &reno::RENO,
+             CongestionControlAlgorithm::CUBIC => &cubic::CUBIC,
+-            // Bbr2Gcongestion is routed to the congestion implementation in
+-            // the gcongestion directory by Recovery::new_with_config;
+-            // LegacyRecovery never gets a RecoveryConfig with the
+-            // Bbr2Gcongestion algorithm.
+-            CongestionControlAlgorithm::Bbr2Gcongestion => unreachable!(),
++            CongestionControlAlgorithm::BBR => &bbr::BBR,
++            CongestionControlAlgorithm::BbrTurbo => &bbr::BBR_TURBO,
++            // Bbr2Gcongestion / Bbr2Turbo are routed to the congestion
++            // implementation in the gcongestion directory by
++            // Recovery::new_with_config; LegacyRecovery never gets them.
++            CongestionControlAlgorithm::Bbr2Gcongestion |
++            CongestionControlAlgorithm::Bbr2Turbo => unreachable!(),
+             #[cfg(feature = "congestion_window_unchecked_available")]
+             CongestionControlAlgorithm::CongestionWindowUnchecked =>
+                 &CONGESTION_WINDOW_UNCHECKED,
+@@ -455,6 +482,7 @@ mod tests {
+     }
+ }
+ 
++mod bbr;
+ mod cubic;
+ mod delivery_rate;
+ mod hystart;
+diff --git a/quiche/src/recovery/congestion/recovery.rs b/quiche/src/recovery/congestion/recovery.rs
+index a56e259..623f7c0 100644
+--- a/quiche/src/recovery/congestion/recovery.rs
++++ b/quiche/src/recovery/congestion/recovery.rs
+@@ -916,8 +916,12 @@ impl RecoveryOps for LegacyRecovery {
+     }
+ 
+     fn max_bandwidth(&self) -> Option<Bandwidth> {
+-        // TODO implement
+-        None
++        let bw = self.congestion.bbr_state.btlbw;
++        if bw > 0 {
++            Some(Bandwidth::from_bytes_per_second(bw))
++        } else {
++            None
++        }
+     }
+ 
+     fn rtt_persistent_jump_count(&self) -> u64 {
+diff --git a/quiche/src/recovery/gcongestion/recovery.rs b/quiche/src/recovery/gcongestion/recovery.rs
+index bb8e5e8..59b7398 100644
+--- a/quiche/src/recovery/gcongestion/recovery.rs
++++ b/quiche/src/recovery/gcongestion/recovery.rs
+@@ -511,7 +511,8 @@ impl GRecovery {
+ 
+     pub fn new(recovery_config: &RecoveryConfig) -> Option<Self> {
+         let cc = match recovery_config.cc_algorithm {
+-            CongestionControlAlgorithm::Bbr2Gcongestion => BBRv2::new(
++            CongestionControlAlgorithm::Bbr2Gcongestion |
++            CongestionControlAlgorithm::Bbr2Turbo => BBRv2::new(
+                 recovery_config.initial_congestion_window_packets,
+                 MAX_WINDOW_PACKETS,
+                 recovery_config.max_send_udp_payload_size,
+diff --git a/quiche/src/recovery/mod.rs b/quiche/src/recovery/mod.rs
+index 1460f69..f4b1297 100644
+--- a/quiche/src/recovery/mod.rs
++++ b/quiche/src/recovery/mod.rs
+@@ -128,6 +128,45 @@ impl std::fmt::Debug for LossDetectionTimer {
+     }
+ }
+ 
++/// Custom tuning parameters for `CongestionControlAlgorithm::BbrTurbo`.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Bbr1TurboParams {
++    /// Enable ACK aggregation (`ExtraAcked`) compensation after `filled_pipe`.
++    pub enable_extra_acked: bool,
++    /// Upper cap of `ExtraAcked` as a ratio of estimated BDP.
++    pub extra_acked_max_bdp_ratio: f64,
++    /// Target `cwnd` fraction of BDP during `ProbeRTT`.
++    pub probe_rtt_bdp_fraction: f64,
++    /// Interval between `ProbeRTT` phases in milliseconds.
++    pub probe_rtt_interval_ms: u64,
++    /// Loss ratio threshold below which micro-loss skips `packet_conservation`.
++    pub micro_loss_threshold: f64,
++    /// Decoupled `cwnd_gain` used during Startup.
++    pub startup_cwnd_gain: f64,
++    /// Drain pacing gain used in the 6-phase `ProbeBW` cycle.
++    pub probe_bw_drain_gain: f64,
++    /// Optional soft upper bound on `cwnd` in bytes (0 = unlimited).
++    pub max_cwnd_bytes: usize,
++    /// Optional soft bandwidth ceiling in Mbps (0 = unlimited).
++    pub bandwidth_ceiling_mbps: u64,
++}
++
++impl Default for Bbr1TurboParams {
++    fn default() -> Self {
++        Self {
++            enable_extra_acked: true,
++            extra_acked_max_bdp_ratio: 0.5,
++            probe_rtt_bdp_fraction: 0.5,
++            probe_rtt_interval_ms: 15_000,
++            micro_loss_threshold: 0.03,
++            startup_cwnd_gain: 2.25,
++            probe_bw_drain_gain: 0.85,
++            max_cwnd_bytes: 0,
++            bandwidth_ceiling_mbps: 0,
++        }
++    }
++}
++
+ #[derive(Clone, Copy, PartialEq)]
+ pub struct RecoveryConfig {
+     pub initial_rtt: Duration,
+@@ -135,6 +174,8 @@ pub struct RecoveryConfig {
+     pub max_ack_delay: Duration,
+     pub cc_algorithm: CongestionControlAlgorithm,
+     pub custom_bbr_params: Option<BbrParams>,
++    pub custom_bbr1_turbo_params: Option<Bbr1TurboParams>,
++    pub max_cwnd_bytes: usize,
+     pub hystart: bool,
+     pub pacing: bool,
+     pub max_pacing_rate: Option<u64>,
+@@ -153,6 +194,8 @@ impl RecoveryConfig {
+             max_ack_delay: Duration::ZERO,
+             cc_algorithm: config.cc_algorithm,
+             custom_bbr_params: config.custom_bbr_params,
++            custom_bbr1_turbo_params: config.custom_bbr1_turbo_params,
++            max_cwnd_bytes: config.max_cwnd_bytes,
+             hystart: config.hystart,
+             pacing: config.pacing,
+             max_pacing_rate: config.max_pacing_rate,
+@@ -391,9 +434,15 @@ pub enum CongestionControlAlgorithm {
+     Reno            = 0,
+     /// CUBIC congestion control algorithm (default). `cubic` in a string form.
+     CUBIC           = 1,
++    /// BBRv1 congestion control algorithm with bug fixes. `bbr` in a string form.
++    BBR             = 2,
++    /// Cross-ocean enhanced BBRv1 (`bbr_turbo`). `bbr_turbo` in a string form.
++    BbrTurbo        = 3,
+     /// BBRv2 congestion control algorithm implementation from gcongestion
+     /// branch. `bbr2_gcongestion` in a string form.
+     Bbr2Gcongestion = 4,
++    /// Cross-ocean enhanced BBRv2 (`bbr2_turbo`). `bbr2_turbo` in a string form.
++    Bbr2Turbo       = 6,
+     /// Uses a fixed congestion window instead of responding to congestion.
+     /// The window defaults to `usize::MAX` and can be set through
+     /// [`Config::set_unchecked_congestion_window()`]. ACK processing, RTT
+@@ -428,9 +477,11 @@ impl FromStr for CongestionControlAlgorithm {
+         match name {
+             "reno" => Ok(CongestionControlAlgorithm::Reno),
+             "cubic" => Ok(CongestionControlAlgorithm::CUBIC),
+-            "bbr" => Ok(CongestionControlAlgorithm::Bbr2Gcongestion),
++            "bbr" => Ok(CongestionControlAlgorithm::BBR),
++            "bbr_turbo" => Ok(CongestionControlAlgorithm::BbrTurbo),
+             "bbr2" => Ok(CongestionControlAlgorithm::Bbr2Gcongestion),
+             "bbr2_gcongestion" => Ok(CongestionControlAlgorithm::Bbr2Gcongestion),
++            "bbr2_turbo" => Ok(CongestionControlAlgorithm::Bbr2Turbo),
+             #[cfg(feature = "congestion_window_unchecked_available")]
+             "congestion_window_unchecked" =>
+                 Ok(CongestionControlAlgorithm::CongestionWindowUnchecked),
+@@ -976,8 +1027,12 @@ mod tests {
+         assert!(!recovery_for_alg(algo).gcongestion_enabled());
+ 
+         let algo = CongestionControlAlgorithm::from_str("bbr").unwrap();
+-        assert_eq!(algo, CongestionControlAlgorithm::Bbr2Gcongestion);
+-        assert!(recovery_for_alg(algo).gcongestion_enabled());
++        assert_eq!(algo, CongestionControlAlgorithm::BBR);
++        assert!(!recovery_for_alg(algo).gcongestion_enabled());
++
++        let algo = CongestionControlAlgorithm::from_str("bbr_turbo").unwrap();
++        assert_eq!(algo, CongestionControlAlgorithm::BbrTurbo);
++        assert!(!recovery_for_alg(algo).gcongestion_enabled());
+ 
+         let algo = CongestionControlAlgorithm::from_str("bbr2").unwrap();
+         assert_eq!(algo, CongestionControlAlgorithm::Bbr2Gcongestion);
+@@ -987,6 +1042,10 @@ mod tests {
+             CongestionControlAlgorithm::from_str("bbr2_gcongestion").unwrap();
+         assert_eq!(algo, CongestionControlAlgorithm::Bbr2Gcongestion);
+         assert!(recovery_for_alg(algo).gcongestion_enabled());
++
++        let algo = CongestionControlAlgorithm::from_str("bbr2_turbo").unwrap();
++        assert_eq!(algo, CongestionControlAlgorithm::Bbr2Turbo);
++        assert!(recovery_for_alg(algo).gcongestion_enabled());
+     }
+ 
+     #[test]

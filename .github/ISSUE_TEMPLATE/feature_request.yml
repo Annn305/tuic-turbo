@@ -1,0 +1,17 @@
+name: Feature Request
+description: Suggest an enhancement, congestion control tuning, or build target
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature Summary
+      description: What problem does this solve or what capability would you like?
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Proposed Implementation / Benchmarks
+      description: Any relevant QUIC / BBR / build details or test observations.

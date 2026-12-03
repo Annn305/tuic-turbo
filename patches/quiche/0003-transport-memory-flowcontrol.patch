@@ -1,0 +1,719 @@
+diff --git a/quiche/src/flowcontrol.rs b/quiche/src/flowcontrol.rs
+index 0398ad9..2abaf40 100644
+--- a/quiche/src/flowcontrol.rs
++++ b/quiche/src/flowcontrol.rs
+@@ -52,6 +52,10 @@ pub struct FlowControl {
+ 
+     /// Last update time of max_data for autotuning the window.
+     last_update: Option<Instant>,
++
++    /// When enabled, send `MAX_DATA` / `MAX_STREAM_DATA` once 1/3 of the
++    /// window has been consumed (`available < window * 2 / 3`) instead of 1/2.
++    early_window_update: bool,
+ }
+ 
+ impl FlowControl {
+@@ -88,14 +92,24 @@ impl FlowControl {
+         self.consumed += consumed;
+     }
+ 
++    /// Configure whether to trigger window updates early (`< window * 2 / 3`).
++    pub fn set_early_window_update(&mut self, enable: bool) {
++        self.early_window_update = enable;
++    }
++
+     /// Returns true if the flow control needs to update max_data.
+     ///
+-    /// This happens when the available window is smaller than the half
+-    /// of the current window.
++    /// By default this happens when the available window is smaller than half
++    /// of the current window; with `early_window_update` enabled, it triggers
++    /// when available window is smaller than `window * 2 / 3`.
+     pub fn should_update_max_data(&self) -> bool {
+         let available_window = self.max_data - self.consumed;
+ 
+-        available_window < (self.window / 2)
++        if self.early_window_update {
++            available_window < (self.window * 2 / 3)
++        } else {
++            available_window < (self.window / 2)
++        }
+     }
+ 
+     /// Returns the new max_data limit.
+@@ -236,4 +250,27 @@ mod tests {
+         fc.ensure_window_lower_bound(101);
+         assert_eq!(fc.window(), 100);
+     }
++
++    #[test]
++    fn early_window_update_triggers_at_two_thirds_remaining() {
++        let mut fc_default = FlowControl::new(300, 300, 600);
++        let mut fc_early = FlowControl::new(300, 300, 600);
++        fc_early.set_early_window_update(true);
++
++        // Consuming 100 bytes leaves 200 bytes == window * 2 / 3 -> not yet.
++        fc_default.add_consumed(100);
++        fc_early.add_consumed(100);
++        assert!(!fc_default.should_update_max_data());
++        assert!(!fc_early.should_update_max_data());
++
++        // Consuming 1 more byte leaves 199 < 200 -> early triggers, default does not.
++        fc_default.add_consumed(1);
++        fc_early.add_consumed(1);
++        assert!(!fc_default.should_update_max_data());
++        assert!(fc_early.should_update_max_data());
++
++        // Default triggers only once available < 150 (consumed > 150).
++        fc_default.add_consumed(50);
++        assert!(fc_default.should_update_max_data());
++    }
+ }
+diff --git a/quiche/src/lib.rs b/quiche/src/lib.rs
+index e717d0f..5ee0a4d 100644
+--- a/quiche/src/lib.rs
++++ b/quiche/src/lib.rs
+@@ -592,6 +592,8 @@ pub struct Config {
+     initial_congestion_window_packets: usize,
+     unchecked_congestion_window: usize,
+     enable_relaxed_loss_threshold: bool,
++    initial_packet_threshold: Option<u64>,
++    early_window_update: bool,
+     enable_cubic_idle_restart_fix: bool,
+     enable_send_streams_blocked: bool,
+ 
+@@ -679,6 +681,8 @@ impl Config {
+                 DEFAULT_INITIAL_CONGESTION_WINDOW_PACKETS,
+             unchecked_congestion_window: usize::MAX,
+             enable_relaxed_loss_threshold: false,
++            initial_packet_threshold: None,
++            early_window_update: false,
+             enable_cubic_idle_restart_fix: true,
+             enable_send_streams_blocked: false,
+             pmtud: false,
+@@ -1213,6 +1217,19 @@ impl Config {
+         self.enable_relaxed_loss_threshold = enable;
+     }
+ 
++    /// Configure the initial packet reordering threshold (RFC 9002 default: 3).
++    pub fn set_initial_packet_threshold(&mut self, thresh: u64) {
++        self.initial_packet_threshold = Some(thresh);
++    }
++
++    /// Configure whether connection and stream receive flow control send
++    /// `MAX_DATA` / `MAX_STREAM_DATA` early (`< window * 2 / 3` remaining).
++    ///
++    /// The default value is false (`< window / 2`).
++    pub fn set_early_window_update(&mut self, enable: bool) {
++        self.early_window_update = enable;
++    }
++
+     /// Configure whether to enable the CUBIC idle restart fix.
+     ///
+     /// When enabled, the epoch shift on idle restart uses the later of
+@@ -2188,11 +2205,17 @@ impl<F: BufFactory> Connection<F> {
+             lost_bytes: 0,
+ 
+             rx_data: 0,
+-            flow_control: flowcontrol::FlowControl::new(
+-                max_rx_data,
+-                initial_flow_control_window,
+-                config.max_connection_window,
+-            ),
++            flow_control: {
++                let mut fc = flowcontrol::FlowControl::new(
++                    max_rx_data,
++                    initial_flow_control_window,
++                    config.max_connection_window,
++                );
++                if config.early_window_update {
++                    fc.set_early_window_update(true);
++                }
++                fc
++            },
+             should_send_max_data: false,
+             should_send_max_streams_bidi: false,
+             should_send_max_streams_uni: false,
+@@ -2206,11 +2229,17 @@ impl<F: BufFactory> Connection<F> {
+ 
+             stream_retrans_bytes: 0,
+ 
+-            streams: stream::StreamMap::new(
+-                config.local_transport_params.initial_max_streams_bidi,
+-                config.local_transport_params.initial_max_streams_uni,
+-                config.max_stream_window,
+-            ),
++            streams: {
++                let mut map = stream::StreamMap::new(
++                    config.local_transport_params.initial_max_streams_bidi,
++                    config.local_transport_params.initial_max_streams_uni,
++                    config.max_stream_window,
++                );
++                if config.early_window_update {
++                    map.set_early_window_update(true);
++                }
++                map
++            },
+ 
+             odcid: None,
+ 
+diff --git a/quiche/src/recovery/congestion/recovery.rs b/quiche/src/recovery/congestion/recovery.rs
+index 623f7c0..6737c22 100644
+--- a/quiche/src/recovery/congestion/recovery.rs
++++ b/quiche/src/recovery/congestion/recovery.rs
+@@ -60,7 +60,6 @@ use crate::recovery::OnAckReceivedOutcome;
+ use crate::recovery::ReleaseDecision;
+ use crate::recovery::ReleaseTime;
+ use crate::recovery::GRANULARITY;
+-use crate::recovery::INITIAL_PACKET_THRESHOLD;
+ use crate::recovery::INITIAL_TIME_THRESHOLD;
+ use crate::recovery::MAX_OUTSTANDING_NON_ACK_ELICITING;
+ use crate::recovery::MAX_PACKET_THRESHOLD;
+@@ -84,6 +83,11 @@ struct RecoveryEpoch {
+     /// about them.
+     sent_packets: VecDeque<Sent>,
+ 
++    /// Lightweight metadata `(pkt_num, time_lost, in_flight)` for recently lost
++    /// packets already popped from `sent_packets`, eliminating head-of-line
++    /// blocking while retaining spurious-loss detection.
++    recent_lost: VecDeque<(u64, Instant, bool)>,
++
+     loss_probes: usize,
+     in_flight_count: usize,
+ 
+@@ -147,6 +151,32 @@ impl RecoveryEpoch {
+                 return Err(Error::OptimisticAckDetected);
+             }
+ 
++            // Check recently lost packets that were already popped from
++            // `sent_packets` to preserve spurious-loss detection without
++            // head-of-line blocking `sent_packets`.
++            if !self.recent_lost.is_empty() {
++                let r_start = self
++                    .recent_lost
++                    .binary_search_by_key(&peer_sent_range.start, |&(pn, _, _)| {
++                        pn
++                    })
++                    .unwrap_or_else(|e| e);
++                let r_idx = r_start;
++                while r_idx < self.recent_lost.len() {
++                    let (pn, _time_lost, in_flight) = self.recent_lost[r_idx];
++                    if pn >= peer_sent_range.end {
++                        break;
++                    }
++                    spurious_losses += 1;
++                    spurious_pkt_thresh
++                        .get_or_insert(largest_acked - pn + 1);
++                    if in_flight {
++                        has_in_flight_spurious_loss = true;
++                    }
++                    self.recent_lost.remove(r_idx);
++                }
++            }
++
+             // Because packets always have incrementing numbers, they are always
+             // in sorted order.
+             let start = if self
+@@ -304,26 +334,46 @@ impl RecoveryEpoch {
+     }
+ 
+     fn drain_acked_and_lost_packets(&mut self, loss_thresh: Instant) {
+-        // In order to avoid removing elements from the middle of the list
+-        // (which would require copying other elements to compact the list),
+-        // we only remove a contiguous range of elements from the start of the
+-        // list.
+-        //
+-        // This means that acked or lost elements coming after this will not
+-        // be removed at this point, but their removal is delayed for a later
+-        // time, once the gaps have been filled.
++        // Pop contiguous acked or lost packets immediately so a single
++        // recently-lost packet at the head never stalls draining of thousands
++        // of subsequent acked packets. Un-acked lost packets still within the
++        // spurious-loss window are moved into the lightweight `recent_lost`
++        // ring buffer.
+         while let Some(pkt) = self.sent_packets.front() {
+-            if let Some(time_lost) = pkt.time_lost {
+-                if time_lost > loss_thresh {
+-                    break;
++            if pkt.time_acked.is_none() && pkt.time_lost.is_none() {
++                break;
++            }
++
++            let popped = self.sent_packets.pop_front().unwrap();
++            if let Some(time_lost) = popped.time_lost {
++                if popped.time_acked.is_none() &&
++                    !popped.is_pmtud_probe &&
++                    time_lost > loss_thresh
++                {
++                    self.recent_lost.push_back((
++                        popped.pkt_num,
++                        time_lost,
++                        popped.in_flight,
++                    ));
+                 }
+             }
++        }
+ 
+-            if pkt.time_acked.is_none() && pkt.time_lost.is_none() {
++        while let Some(&(_, time_lost, _)) = self.recent_lost.front() {
++            if time_lost > loss_thresh {
+                 break;
+             }
++            self.recent_lost.pop_front();
++        }
+ 
+-            self.sent_packets.pop_front();
++        // Lazy shrink to reclaim peak VecDeque capacity after bursts.
++        let cap = self.sent_packets.capacity();
++        if cap > 4096 && self.sent_packets.len() * 4 < cap {
++            self.sent_packets.shrink_to(cap / 2);
++        }
++        let rl_cap = self.recent_lost.capacity();
++        if rl_cap > 1024 && self.recent_lost.len() * 4 < rl_cap {
++            self.recent_lost.shrink_to(rl_cap / 2);
+         }
+     }
+ 
+@@ -368,6 +418,8 @@ pub struct LegacyRecovery {
+ 
+     time_thresh: f64,
+ 
++    enable_relaxed_loss_threshold: bool,
++
+     bytes_in_flight: BytesInFlight,
+ 
+     bytes_lost: u64,
+@@ -405,10 +457,13 @@ impl LegacyRecovery {
+ 
+             lost_spurious_count: 0,
+ 
+-            pkt_thresh: INITIAL_PACKET_THRESHOLD,
++            pkt_thresh: recovery_config.initial_packet_threshold,
+ 
+             time_thresh: INITIAL_TIME_THRESHOLD,
+ 
++            enable_relaxed_loss_threshold: recovery_config
++                .enable_relaxed_loss_threshold,
++
+             bytes_in_flight: Default::default(),
+ 
+             bytes_lost: 0,
+@@ -686,8 +741,13 @@ impl RecoveryOps for LegacyRecovery {
+ 
+         self.lost_spurious_count += spurious_losses;
+         if let Some(thresh) = spurious_pkt_thresh {
++            let relaxed = if self.enable_relaxed_loss_threshold {
++                thresh.max(8)
++            } else {
++                thresh
++            };
+             self.pkt_thresh =
+-                self.pkt_thresh.max(thresh.min(MAX_PACKET_THRESHOLD));
++                self.pkt_thresh.max(relaxed.min(MAX_PACKET_THRESHOLD));
+             self.time_thresh = PACKET_REORDER_TIME_THRESHOLD;
+         }
+ 
+@@ -854,6 +914,7 @@ impl RecoveryOps for LegacyRecovery {
+         self.bytes_in_flight.saturating_subtract(unacked_bytes, now);
+ 
+         epoch.sent_packets.clear();
++        epoch.recent_lost.clear();
+         epoch.clear_lost_frames();
+         epoch.acked_frames.clear();
+ 
+@@ -1177,4 +1238,160 @@ mod tests {
+ 
+         let _ = r.pto_time_and_space(handshake_status, now);
+     }
++
++    #[test]
++    fn recent_lost_eliminates_sent_packets_hol_blocking_and_preserves_spurious() {
++        use crate::recovery::RecoveryOps;
++        use smallvec::smallvec;
++
++        let config = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
++        let mut r = LegacyRecovery::new(&config);
++        let t0 = Instant::now();
++        let mss = r.max_datagram_size;
++
++        // Send 20 packets.
++        for pn in 0..20u64 {
++            let pkt = Sent {
++                pkt_num: pn,
++                frames: smallvec![],
++                time_sent: t0,
++                time_acked: None,
++                time_lost: None,
++                size: mss,
++                ack_eliciting: true,
++                in_flight: true,
++                delivered: 0,
++                delivered_time: t0,
++                first_sent_time: t0,
++                is_app_limited: false,
++                tx_in_flight: 0,
++                lost: 0,
++                has_data: false,
++                is_pmtud_probe: false,
++            };
++            r.on_packet_sent(
++                pkt,
++                Epoch::Application,
++                HandshakeStatus::default(),
++                t0,
++                "",
++            );
++        }
++
++        // Ack packets 1..20 (skipping head packet 0 -> packet 0 declared lost).
++        let t1 = t0 + Duration::from_millis(50);
++        let mut acked = RangeSet::default();
++        acked.insert(1..20);
++        let out = r
++            .on_ack_received(
++                &acked,
++                0,
++                Epoch::Application,
++                HandshakeStatus::default(),
++                t1,
++                None,
++                "",
++            )
++            .unwrap();
++        assert_eq!(out.lost_packets, 1);
++
++        // Send & ack one more packet within 1 RTT to trigger drain.
++        let t2 = t1 + Duration::from_millis(5);
++        let pkt20 = Sent {
++            pkt_num: 20,
++            frames: smallvec![],
++            time_sent: t2,
++            time_acked: None,
++            time_lost: None,
++            size: mss,
++            ack_eliciting: true,
++            in_flight: true,
++            delivered: 0,
++            delivered_time: t2,
++            first_sent_time: t2,
++            is_app_limited: false,
++            tx_in_flight: 0,
++            lost: 0,
++            has_data: false,
++            is_pmtud_probe: false,
++        };
++        r.on_packet_sent(
++            pkt20,
++            Epoch::Application,
++            HandshakeStatus::default(),
++            t2,
++            "",
++        );
++        let mut acked2 = RangeSet::default();
++        acked2.insert(20..21);
++        r.on_ack_received(
++            &acked2,
++            0,
++            Epoch::Application,
++            HandshakeStatus::default(),
++            t2 + Duration::from_millis(5),
++            None,
++            "",
++        )
++        .unwrap();
++
++        // `sent_packets` must NOT be blocked by head-of-line lost packet 0!
++        assert_eq!(r.sent_packets_len(Epoch::Application), 0);
++        assert_eq!(r.epochs[Epoch::Application].recent_lost.len(), 1);
++
++        // Late ACK carrying packet 0 + new packet 21 detects spurious loss via `recent_lost`!
++        let t3 = t2 + Duration::from_millis(10);
++        let pkt21 = Sent {
++            pkt_num: 21,
++            frames: smallvec![],
++            time_sent: t3,
++            time_acked: None,
++            time_lost: None,
++            size: mss,
++            ack_eliciting: true,
++            in_flight: true,
++            delivered: 0,
++            delivered_time: t3,
++            first_sent_time: t3,
++            is_app_limited: false,
++            tx_in_flight: 0,
++            lost: 0,
++            has_data: false,
++            is_pmtud_probe: false,
++        };
++        r.on_packet_sent(
++            pkt21,
++            Epoch::Application,
++            HandshakeStatus::default(),
++            t3,
++            "",
++        );
++        let mut late_ack = RangeSet::default();
++        late_ack.insert(0..1);
++        late_ack.insert(21..22);
++        let out_spurious = r
++            .on_ack_received(
++                &late_ack,
++                0,
++                Epoch::Application,
++                HandshakeStatus::default(),
++                t3 + Duration::from_millis(5),
++                None,
++                "",
++            )
++            .unwrap();
++        assert_eq!(out_spurious.spurious_losses, 1);
++        assert_eq!(r.lost_spurious_count(), 1);
++        assert!(r.epochs[Epoch::Application].recent_lost.is_empty());
++    }
++
++    #[test]
++    fn lazy_shrink_reclaims_sent_packets_capacity() {
++        let mut epoch = RecoveryEpoch::default();
++        let now = Instant::now();
++        epoch.sent_packets.reserve(8192);
++        assert!(epoch.sent_packets.capacity() >= 8192);
++        epoch.drain_acked_and_lost_packets(now);
++        assert!(epoch.sent_packets.capacity() < 8192);
++    }
+ }
+diff --git a/quiche/src/recovery/gcongestion/recovery.rs b/quiche/src/recovery/gcongestion/recovery.rs
+index bf807c2..b1a7488 100644
+--- a/quiche/src/recovery/gcongestion/recovery.rs
++++ b/quiche/src/recovery/gcongestion/recovery.rs
+@@ -34,6 +34,7 @@ use crate::recovery::ReleaseDecision;
+ use crate::recovery::Sent;
+ use crate::recovery::StartupExit;
+ use crate::recovery::GRANULARITY;
++#[cfg(test)]
+ use crate::recovery::INITIAL_PACKET_THRESHOLD;
+ use crate::recovery::INITIAL_TIME_THRESHOLD;
+ use crate::recovery::MAX_OUTSTANDING_NON_ACK_ELICITING;
+@@ -413,7 +414,7 @@ impl LossThreshold {
+                 None
+             };
+         LossThreshold {
+-            pkt_thresh: Some(INITIAL_PACKET_THRESHOLD),
++            pkt_thresh: Some(recovery_config.initial_packet_threshold),
+             time_thresh: INITIAL_TIME_THRESHOLD,
+             time_thresh_overhead,
+         }
+diff --git a/quiche/src/recovery/mod.rs b/quiche/src/recovery/mod.rs
+index f4b1297..5ff4528 100644
+--- a/quiche/src/recovery/mod.rs
++++ b/quiche/src/recovery/mod.rs
+@@ -183,6 +183,7 @@ pub struct RecoveryConfig {
+     /// Fixed congestion window in bytes for the unchecked controller.
+     pub unchecked_congestion_window: usize,
+     pub enable_relaxed_loss_threshold: bool,
++    pub initial_packet_threshold: u64,
+     pub enable_cubic_idle_restart_fix: bool,
+ }
+ 
+@@ -203,6 +204,10 @@ impl RecoveryConfig {
+                 .initial_congestion_window_packets,
+             unchecked_congestion_window: config.unchecked_congestion_window,
+             enable_relaxed_loss_threshold: config.enable_relaxed_loss_threshold,
++            initial_packet_threshold: config
++                .initial_packet_threshold
++                .unwrap_or(INITIAL_PACKET_THRESHOLD)
++                .clamp(INITIAL_PACKET_THRESHOLD, MAX_PACKET_THRESHOLD),
+             enable_cubic_idle_restart_fix: config.enable_cubic_idle_restart_fix,
+         }
+     }
+@@ -1454,7 +1459,10 @@ mod tests {
+             }
+         );
+ 
+-        assert_eq!(r.sent_packets_len(packet::Epoch::Application), 4);
++        // In LegacyRecovery, head-of-line lost packets are moved to `recent_lost`
++        // immediately so subsequent acked packets drain without blocking.
++        let expected_len = if r.gcongestion_enabled() { 4 } else { 0 };
++        assert_eq!(r.sent_packets_len(packet::Epoch::Application), expected_len);
+         assert_eq!(r.bytes_in_flight(), 0);
+         assert_eq!(r.bytes_in_flight_duration(), Duration::from_millis(40));
+ 
+@@ -1655,7 +1663,8 @@ mod tests {
+         r.on_loss_detection_timeout(HandshakeStatus::default(), now, "");
+         assert_eq!(r.loss_probes(packet::Epoch::Application), 0);
+ 
+-        assert_eq!(r.sent_packets_len(packet::Epoch::Application), 2);
++        let expected_len = if r.gcongestion_enabled() { 2 } else { 0 };
++        assert_eq!(r.sent_packets_len(packet::Epoch::Application), expected_len);
+         assert_eq!(r.bytes_in_flight(), 0);
+         assert_eq!(r.bytes_in_flight_duration(), Duration::from_micros(11250));
+ 
+@@ -1749,9 +1758,10 @@ mod tests {
+             assert_eq!(r.rtt(), Duration::from_millis(10));
+             assert_eq!(r.min_rtt(), Some(Duration::from_millis(10)));
+         }
+-        // Since we only remove packets from the back to avoid compaction, the
+-        // send length remains the same after receiving reordered ACKs
+-        assert_eq!(r.sent_packets_len(packet::Epoch::Application), 4);
++        // In LegacyRecovery, lost head packet 0 is popped into `recent_lost`,
++        // leaving 3 entries (unacked packet 1 plus acked packets 2..=3).
++        let expected_len = if r.gcongestion_enabled() { 4 } else { 3 };
++        assert_eq!(r.sent_packets_len(packet::Epoch::Application), expected_len);
+         assert_eq!(r.pkt_thresh().unwrap(), INITIAL_PACKET_THRESHOLD);
+         assert_eq!(r.time_thresh(), INITIAL_TIME_THRESHOLD);
+ 
+@@ -2865,7 +2875,8 @@ mod tests {
+         r.on_loss_detection_timeout(HandshakeStatus::default(), now, "");
+         assert_eq!(r.loss_probes(packet::Epoch::Application), 0);
+ 
+-        assert_eq!(r.sent_packets_len(packet::Epoch::Application), 2);
++        let expected_len = if r.gcongestion_enabled() { 2 } else { 0 };
++        assert_eq!(r.sent_packets_len(packet::Epoch::Application), expected_len);
+         assert_eq!(r.in_flight_count(packet::Epoch::Application), 0);
+         assert_eq!(r.bytes_in_flight(), 0);
+         assert_eq!(r.bytes_in_flight_duration(), Duration::from_micros(11250));
+diff --git a/quiche/src/stream/mod.rs b/quiche/src/stream/mod.rs
+index 54feedb..344ebe6 100644
+--- a/quiche/src/stream/mod.rs
++++ b/quiche/src/stream/mod.rs
+@@ -226,6 +226,9 @@ pub struct StreamMap<F: BufFactory = DefaultBufFactory> {
+     /// The maximum size of a stream window.
+     max_stream_window: u64,
+ 
++    /// Whether streams created in this map use early `MAX_STREAM_DATA` updates.
++    early_window_update: bool,
++
+     /// Total number of bytes in send buffers across all streams.
+     tx_buffered: usize,
+ }
+@@ -249,6 +252,10 @@ impl<F: BufFactory> StreamMap<F> {
+         }
+     }
+ 
++    pub fn set_early_window_update(&mut self, enable: bool) {
++        self.early_window_update = enable;
++    }
++
+     /// Returns the stream with the given ID if it exists.
+     pub fn get(&self, id: u64) -> Option<&Stream<F>> {
+         self.streams.get(&id)
+@@ -366,7 +373,7 @@ impl<F: BufFactory> StreamMap<F> {
+                 };
+ 
+                 let initial_window = max_rx_data;
+-                let s = Stream::new(
++                let mut s = Stream::new(
+                     id,
+                     max_rx_data,
+                     max_tx_data,
+@@ -374,6 +381,9 @@ impl<F: BufFactory> StreamMap<F> {
+                     initial_window,
+                     self.max_stream_window,
+                 );
++                if self.early_window_update {
++                    s.recv.set_early_window_update(true);
++                }
+ 
+                 let is_writable = s.is_writable();
+ 
+diff --git a/quiche/src/stream/recv_buf.rs b/quiche/src/stream/recv_buf.rs
+index 41d93af..51898ce 100644
+--- a/quiche/src/stream/recv_buf.rs
++++ b/quiche/src/stream/recv_buf.rs
+@@ -84,6 +84,11 @@ impl RecvBuf {
+         }
+     }
+ 
++    /// Configures early `MAX_STREAM_DATA` window updates on this stream.
++    pub fn set_early_window_update(&mut self, enable: bool) {
++        self.flow_control.set_early_window_update(enable);
++    }
++
+     /// Inserts the given chunk of data in the buffer.
+     ///
+     /// This also takes care of enforcing stream flow control limits, as well
+diff --git a/tokio-quiche/src/settings/config.rs b/tokio-quiche/src/settings/config.rs
+index 2c14b63..acfd686 100644
+--- a/tokio-quiche/src/settings/config.rs
++++ b/tokio-quiche/src/settings/config.rs
+@@ -198,6 +198,18 @@ fn make_quiche_config(
+     config.set_enable_relaxed_loss_threshold(
+         quic_settings.enable_relaxed_loss_threshold,
+     );
++    if let Some(thresh) = quic_settings.initial_packet_threshold {
++        config.set_initial_packet_threshold(thresh);
++    }
++    if quic_settings.early_window_update {
++        config.set_early_window_update(true);
++    }
++    if quic_settings.max_cwnd_bytes > 0 {
++        config.set_max_cwnd_bytes(quic_settings.max_cwnd_bytes);
++    }
++    if let Some(bbr1_params) = quic_settings.custom_bbr1_turbo_params.0 {
++        config.set_bbr1_turbo_params(bbr1_params);
++    }
+     config.discover_pmtu(quic_settings.discover_path_mtu);
+     config.set_pmtud_max_probes(quic_settings.pmtud_max_probes);
+     config.enable_hystart(quic_settings.enable_hystart);
+diff --git a/tokio-quiche/src/settings/quic.rs b/tokio-quiche/src/settings/quic.rs
+index 0c1c8fe..2ad0cc5 100644
+--- a/tokio-quiche/src/settings/quic.rs
++++ b/tokio-quiche/src/settings/quic.rs
+@@ -75,6 +75,29 @@ impl<'de> serde::Deserialize<'de> for BbrParamsField {
+ 
+ impl foundations::settings::Settings for BbrParamsField {}
+ 
++/// Newtype wrapper carrying [`quiche::Bbr1TurboParams`] through `QuicSettings`.
++#[derive(Clone, Debug, Default)]
++pub struct Bbr1TurboParamsField(pub Option<quiche::Bbr1TurboParams>);
++
++impl serde::Serialize for Bbr1TurboParamsField {
++    fn serialize<S: serde::Serializer>(
++        &self, serializer: S,
++    ) -> Result<S::Ok, S::Error> {
++        serializer.serialize_none()
++    }
++}
++
++impl<'de> serde::Deserialize<'de> for Bbr1TurboParamsField {
++    fn deserialize<D: serde::Deserializer<'de>>(
++        deserializer: D,
++    ) -> Result<Self, D::Error> {
++        serde::de::IgnoredAny::deserialize(deserializer)?;
++        Ok(Self(None))
++    }
++}
++
++impl foundations::settings::Settings for Bbr1TurboParamsField {}
++
+ /// QUIC configuration parameters.
+ #[serde_as]
+ #[settings]
+@@ -240,6 +263,15 @@ pub struct QuicSettings {
+     /// Defaults to `false`.
+     pub enable_relaxed_loss_threshold: bool,
+ 
++    /// Optional initial packet reordering threshold (RFC 9002 default: 3).
++    pub initial_packet_threshold: Option<u64>,
++
++    /// Send `MAX_DATA` / `MAX_STREAM_DATA` early (`< window * 2 / 3`).
++    pub early_window_update: bool,
++
++    /// Optional soft upper bound on congestion window in bytes (0 = unlimited).
++    pub max_cwnd_bytes: usize,
++
+     /// Configures whether to do path MTU discovery.
+     ///
+     /// Defaults to `false`.
+@@ -275,6 +307,11 @@ pub struct QuicSettings {
+     #[serde(skip)]
+     pub custom_bbr_params: BbrParamsField,
+ 
++    /// Custom `bbr_turbo` (enhanced BBRv1) parameters applied via
++    /// `quiche::Config::set_bbr1_turbo_params`.
++    #[serde(skip)]
++    pub custom_bbr1_turbo_params: Bbr1TurboParamsField,
++
+     /// Optionally enables pacing for outgoing packets.
+     ///
+     /// Note: this also requires pacing-compatible

@@ -1,0 +1,11 @@
+build/
+dist/
+upstream/
+target/
+*.log
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+*.tar.gz
+*.zip

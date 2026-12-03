@@ -1,0 +1,762 @@
+diff --git a/crates/wind-quic/src/quiche/driver.rs b/crates/wind-quic/src/quiche/driver.rs
+index e4a5c0a..88e08d2 100644
+--- a/crates/wind-quic/src/quiche/driver.rs
++++ b/crates/wind-quic/src/quiche/driver.rs
+@@ -526,12 +526,13 @@ impl BridgeDriver {
+ 				}
+ 			}
+ 		}
+-		self.flush_inbound(sid);
++		self.flush_inbound(sid, Some(qconn));
+ 	}
+ 
+ 	/// Move buffered inbound bytes into the handle's recv channel; drop the
+-	/// sender on EOF.
+-	fn flush_inbound(&mut self, sid: u64) {
++	/// sender on EOF or trigger `Shutdown::Read` cleanup when the handle dropped.
++	fn flush_inbound(&mut self, sid: u64, qconn: Option<&mut QuicheConnection>) {
++		let mut handle_closed = false;
+ 		if let Some(st) = self.streams.get_mut(&sid)
+ 			&& let Some(recv) = &mut st.recv
+ 		{
+@@ -548,14 +549,22 @@ impl BridgeDriver {
+ 					Err(TrySendError::Closed(())) => {
+ 						recv.pending.clear();
+ 						recv.pending_len = 0;
++						handle_closed = true;
+ 						break;
+ 					}
+ 				}
+ 			}
+-			if recv.pending.is_empty() && recv.deliver_end() {
++			if handle_closed || (recv.pending.is_empty() && recv.deliver_end()) {
+ 				st.recv = None;
+ 			}
+ 		}
++		if handle_closed {
++			if let Some(qconn) = qconn {
++				let _ = qconn.stream_shutdown(sid, Shutdown::Read, 0);
++			} else {
++				self.pending_shutdowns.push_back((sid, false, 0));
++			}
++		}
+ 		self.maybe_cleanup(sid);
+ 	}
+ 
+@@ -631,6 +640,22 @@ impl BridgeDriver {
+ 		}
+ 	}
+ 
++	/// Update per-stream state after `stream_shutdown` and clean up finished
++	/// uni/bi streams immediately so stopped streams do not linger in `streams`.
++	fn apply_stream_shutdown_state(&mut self, sid: u64, write: bool) {
++		if let Some(st) = self.streams.get_mut(&sid) {
++			if write {
++				// A write-direction reset supersedes any pending FIN.
++				st.out_queue.clear();
++				st.out_queue_len = 0;
++				st.send = SendPhase::Failed;
++			} else {
++				st.recv = None;
++			}
++		}
++		self.maybe_cleanup(sid);
++	}
++
+ 	fn handle_cmd(&mut self, cmd: DriverCommand) {
+ 		match cmd {
+ 			DriverCommand::OpenBi(reply) => self.pending_opens.push_back(PendingOpen::Bi(reply)),
+@@ -876,15 +901,7 @@ impl ApplicationOverQuic for BridgeDriver {
+ 		while let Some((sid, write, code)) = self.pending_shutdowns.pop_front() {
+ 			let dir = if write { Shutdown::Write } else { Shutdown::Read };
+ 			let _ = qconn.stream_shutdown(sid, dir, code);
+-			// A write-direction reset supersedes any pending FIN. Mark the send
+-			// side finished/failed so `write_stream` doesn't later emit a clean
+-			// FIN (which would race the RESET and could surface as a clean EOF
+-			// at the peer).
+-			if write && let Some(st) = self.streams.get_mut(&sid) {
+-				st.out_queue.clear();
+-				st.out_queue_len = 0;
+-				st.send = SendPhase::Failed;
+-			}
++			self.apply_stream_shutdown_state(sid, write);
+ 		}
+ 
+ 		while let Some(dg) = self.out_datagrams.front() {
+@@ -918,7 +935,7 @@ impl ApplicationOverQuic for BridgeDriver {
+ 		}
+ 		// Re-flush inbound in case the handle drained its recv channels.
+ 		for sid in &sids {
+-			self.flush_inbound(*sid);
++			self.flush_inbound(*sid, Some(qconn));
+ 		}
+ 		Ok(())
+ 	}
+@@ -960,15 +977,39 @@ mod tests {
+ 		recv.pending_len = 3;
+ 		driver.streams.insert(2, stream);
+ 
+-		driver.flush_inbound(2);
++		driver.flush_inbound(2, None);
+ 		assert!(driver.streams.contains_key(&2));
+ 		assert_eq!(rx.try_recv().unwrap(), Ok(Bytes::from_static(b"abc")));
+-		driver.flush_inbound(2);
++		driver.flush_inbound(2, None);
+ 		assert_eq!(rx.try_recv().unwrap(), Err(17));
+ 		assert!(!driver.streams.contains_key(&2));
+ 		assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)));
+ 	}
+ 
++	#[test]
++	fn read_shutdown_and_closed_channel_cleanup_uni_stream() {
++		let (mut driver, _ready) = BridgeDriver::new(true, ([127, 0, 0, 1], 9).into(), Span::none());
++
++		// 1. Explicit Shutdown::Read cleans up a uni stream from `streams`.
++		let (tx1, _rx1) = mpsc::channel(1);
++		driver.streams.insert(6, StreamIo::new(Some(tx1), SendPhase::Absent));
++		driver.apply_stream_shutdown_state(6, false);
++		assert!(!driver.streams.contains_key(&6));
++
++		// 2. Dropped recv handle (TrySendError::Closed) queues Shutdown::Read
++		//    and removes the uni stream immediately.
++		let (tx2, rx2) = mpsc::channel(1);
++		let mut stream2 = StreamIo::new(Some(tx2), SendPhase::Absent);
++		stream2.recv.as_mut().unwrap().pending.push_back(Bytes::from_static(b"junk"));
++		stream2.recv.as_mut().unwrap().pending_len = 4;
++		driver.streams.insert(10, stream2);
++		drop(rx2);
++
++		driver.flush_inbound(10, None);
++		assert!(!driver.streams.contains_key(&10));
++		assert_eq!(driver.pending_shutdowns.pop_front(), Some((10, false, 0)));
++	}
++
+ 	#[test]
+ 	fn closing_the_writer_preserves_abort_and_failed_write_semantics() {
+ 		let mut phase = SendPhase::open();
+diff --git a/crates/wind-quic/src/quiche/stream.rs b/crates/wind-quic/src/quiche/stream.rs
+index f434080..2a15a75 100644
+--- a/crates/wind-quic/src/quiche/stream.rs
++++ b/crates/wind-quic/src/quiche/stream.rs
+@@ -119,6 +119,9 @@ pub struct QuicheRecv {
+ 	/// channel (sender dropped) signals the peer's FIN → clean EOF.
+ 	rx: mpsc::Receiver<InboundItem>,
+ 	leftover: Bytes,
++	/// Whether clean EOF, peer reset, or an explicit `stop()` has already
++	/// concluded this receive half.
++	finished_or_stopped: bool,
+ }
+ 
+ impl QuicheRecv {
+@@ -128,6 +131,7 @@ impl QuicheRecv {
+ 			cmd_tx,
+ 			rx,
+ 			leftover: Bytes::new(),
++			finished_or_stopped: false,
+ 		}
+ 	}
+ }
+@@ -152,13 +156,17 @@ impl AsyncRead for QuicheRecv {
+ 				// truncated-but-clean EOF, so callers can tell a complete
+ 				// stream from an aborted one.
+ 				Poll::Ready(Some(Err(code))) => {
++					self.finished_or_stopped = true;
+ 					return Poll::Ready(Err(io::Error::new(
+ 						io::ErrorKind::ConnectionReset,
+ 						format!("quic stream reset by peer (code {code})"),
+ 					)));
+ 				}
+ 				// Sender dropped → peer finished sending → clean EOF.
+-				Poll::Ready(None) => return Poll::Ready(Ok(())),
++				Poll::Ready(None) => {
++					self.finished_or_stopped = true;
++					return Poll::Ready(Ok(()));
++				}
+ 				Poll::Pending => return Poll::Pending,
+ 			}
+ 		}
+@@ -171,6 +179,7 @@ impl AsyncRead for QuicheRecv {
+ 
+ impl QuicRecvStream for QuicheRecv {
+ 	fn stop(&mut self, code: u64) {
++		self.finished_or_stopped = true;
+ 		let _ = self.cmd_tx.send(DriverCommand::StreamShutdown {
+ 			sid: self.sid,
+ 			write: false,
+@@ -183,6 +192,18 @@ impl QuicRecvStream for QuicheRecv {
+ 	}
+ }
+ 
++impl Drop for QuicheRecv {
++	fn drop(&mut self) {
++		if !self.finished_or_stopped {
++			let _ = self.cmd_tx.send(DriverCommand::StreamShutdown {
++				sid: self.sid,
++				write: false,
++				code: 0,
++			});
++		}
++	}
++}
++
+ #[cfg(test)]
+ mod tests {
+ 	use std::{io, time::Duration};
+@@ -270,4 +291,57 @@ mod tests {
+ 		);
+ 		assert_back_channel_closed(&mut out_rx).await;
+ 	}
++
++	#[tokio::test]
++	async fn dropping_unfinished_recv_sends_stop_sending() {
++		let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
++		let (_tx, rx) = mpsc::channel(STREAM_CHAN_CAP);
++		{
++			let _recv = QuicheRecv::new(14, cmd_tx, rx);
++		}
++		let cmd = cmd_rx.recv().await.expect("dropping active QuicheRecv must send StreamShutdown");
++		assert!(matches!(
++			cmd,
++			DriverCommand::StreamShutdown {
++				sid: 14,
++				write: false,
++				code: 0
++			}
++		));
++	}
++
++	#[tokio::test]
++	async fn explicit_stop_or_eof_does_not_duplicate_shutdown_on_drop() {
++		use tokio::io::AsyncReadExt as _;
++
++		// Explicit stop sends code 0x100 once and does not emit code 0 on drop.
++		let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
++		let (_tx, rx) = mpsc::channel(STREAM_CHAN_CAP);
++		{
++			let mut recv = QuicheRecv::new(18, cmd_tx, rx);
++			recv.stop(0x100);
++		}
++		let cmd = cmd_rx.try_recv().expect("stop must send StreamShutdown");
++		assert!(matches!(
++			cmd,
++			DriverCommand::StreamShutdown {
++				sid: 18,
++				write: false,
++				code: 0x100
++			}
++		));
++		assert!(cmd_rx.try_recv().is_err(), "drop after stop must not emit a duplicate shutdown");
++
++		// Clean EOF marks finished_or_stopped so drop sends nothing.
++		let (cmd_tx2, mut cmd_rx2) = mpsc::unbounded_channel();
++		let (tx2, rx2) = mpsc::channel(STREAM_CHAN_CAP);
++		drop(tx2);
++		{
++			let mut recv2 = QuicheRecv::new(22, cmd_tx2, rx2);
++			let mut buf = [0u8; 8];
++			let n = recv2.read(&mut buf).await.unwrap();
++			assert_eq!(n, 0);
++		}
++		assert!(cmd_rx2.try_recv().is_err(), "drop after clean EOF must not send STOP_SENDING");
++	}
+ }
+diff --git a/crates/wind-tuic/src/server/mod.rs b/crates/wind-tuic/src/server/mod.rs
+index 939f252..b978d44 100644
+--- a/crates/wind-tuic/src/server/mod.rs
++++ b/crates/wind-tuic/src/server/mod.rs
+@@ -11,7 +11,16 @@
+ //! (the reference behavior) and the replacement for the bespoke `wind-tuiche`
+ //! driver.
+ 
+-use std::{collections::HashMap, future::Future, net::SocketAddr, sync::Arc, time::Duration};
++use std::{
++	collections::HashMap,
++	future::Future,
++	net::SocketAddr,
++	sync::{
++		Arc,
++		atomic::{AtomicU64, Ordering},
++	},
++	time::{Duration, Instant},
++};
+ 
+ use eyre::Context as _;
+ use moka::future::Cache;
+@@ -27,7 +36,7 @@ use wind_core::{
+ 	rule::NetworkType,
+ 	udp::{UdpPacket, UdpStream as CoreUdpStream},
+ };
+-use wind_quic::{QuicConnection, QuicError};
++use wind_quic::{QuicConnection, QuicError, QuicRecvStream, QuicSendStream};
+ 
+ use crate::{
+ 	active::ActiveConnections,
+@@ -148,6 +157,18 @@ async fn acceptor_loop<A, AccFut, HFut, AccFn, HFn>(
+ 
+ const MAX_AUTH_ATTEMPTS: u8 = 3;
+ 
++/// Application-layer QUIC `STOP_SENDING` / `RESET_STREAM` error code sent when
++/// isolating a malformed stream on an already-authenticated TUIC connection.
++const TUIC_ERR_MALFORMED_STREAM: u64 = 0x100;
++
++/// Minimum interval (ms) between `warn!` logs for malformed streams on one
++/// connection to prevent log floods while keeping visibility.
++const MALFORMED_WARN_INTERVAL_MS: u64 = 5_000;
++
++/// Abuse circuit-breaker: only close an authenticated connection if a peer
++/// exceeds this many malformed streams on the same connection.
++const MAX_MALFORMED_STREAMS_PER_CONN: u64 = 2_000;
++
+ /// Complete Authenticate commands reserve a turn before any credential work.
+ /// Only the next turn may verify or publish an identity on this connection.
+ enum AuthState {
+@@ -190,6 +211,13 @@ struct InboundCtx<C: QuicConnection> {
+ 	/// `serve_connection`). Cancelling it closes the connection — used as the
+ 	/// kick handle stored in `active`.
+ 	conn_cancel: CancellationToken,
++	/// Per-connection counter of malformed streams ignored after auth.
++	malformed_stream_count: AtomicU64,
++	/// Monotonic millisecond timestamp (relative to `created_at`) of the last
++	/// `warn!` log for a malformed stream.
++	last_malformed_warn_ms: AtomicU64,
++	/// Connection creation timestamp for monotonic log rate-limiting.
++	created_at: Instant,
+ }
+ 
+ impl<C: QuicConnection> InboundCtx<C> {
+@@ -205,6 +233,48 @@ impl<C: QuicConnection> InboundCtx<C> {
+ 		matches!(*self.auth.borrow(), AuthState::Authenticated(_))
+ 	}
+ 
++	/// Record and rate-limit log a malformed stream on an authenticated
++	/// connection. Never closes the connection under normal occurrences; only
++	/// trips the abuse circuit-breaker above `MAX_MALFORMED_STREAMS_PER_CONN`.
++	fn record_malformed_stream(&self, stream_id: u64, prefix: [u8; 2]) {
++		let count = self.malformed_stream_count.fetch_add(1, Ordering::Relaxed) + 1;
++		if count > MAX_MALFORMED_STREAMS_PER_CONN {
++			warn!(
++				stream_id,
++				prefix = ?prefix,
++				count,
++				"closing authenticated TUIC connection: malformed stream abuse limit exceeded"
++			);
++			self.conn.close(TUIC_ERR_MALFORMED_STREAM as u32, b"malformed stream abuse");
++			return;
++		}
++
++		let now_ms = self.created_at.elapsed().as_millis() as u64;
++		let prev_ms = self.last_malformed_warn_ms.load(Ordering::Relaxed);
++		let should_warn = count == 1
++			|| (now_ms.saturating_sub(prev_ms) >= MALFORMED_WARN_INTERVAL_MS
++				&& self
++					.last_malformed_warn_ms
++					.compare_exchange(prev_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
++					.is_ok());
++
++		if should_warn {
++			warn!(
++				stream_id,
++				prefix = ?prefix,
++				count,
++				"ignoring malformed stream on authenticated TUIC connection"
++			);
++		} else {
++			tracing::debug!(
++				stream_id,
++				prefix = ?prefix,
++				count,
++				"ignoring malformed stream on authenticated TUIC connection"
++			);
++		}
++	}
++
+ 	async fn claim_authentication(&self) -> eyre::Result<()> {
+ 		enum Admission {
+ 			Turn(u8),
+@@ -558,6 +628,9 @@ pub async fn serve_connection_with_gc<C, CB>(
+ 		inbound_tag,
+ 		active,
+ 		conn_cancel: cancel.clone(),
++		malformed_stream_count: AtomicU64::new(0),
++		last_malformed_warn_ms: AtomicU64::new(0),
++		created_at: Instant::now(),
+ 	});
+ 
+ 	// Per-connection HTTP/3 masquerade router: a parked `run_masquerade` task
+@@ -671,16 +744,7 @@ pub async fn serve_connection_with_gc<C, CB>(
+ 						let task_cancel = uni_task_cancel.clone();
+ 						async move {
+ 							spawn_connection_child(task_cancel, async move {
+-								let mut recv = recv;
+-								let Some(prefix) = read_prefix(&mut recv).await else { return };
+-								let recv = wind_quic::PrefixedRecv::new(bytes::Bytes::copy_from_slice(&prefix), recv);
+-								if is_tuic_prefix(prefix) {
+-									if let Err(e) = handle_uni_stream(conn, recv, cb).await {
+-										error!("Uni stream error: {e:?}");
+-									}
+-								} else {
+-									route_non_tuic(&conn, h3.as_ref(), H3Stream::Uni(recv));
+-								}
++								dispatch_uni_stream(conn, recv, cb, h3.as_ref()).await;
+ 							});
+ 						}
+ 					},
+@@ -711,16 +775,7 @@ pub async fn serve_connection_with_gc<C, CB>(
+ 						let task_cancel = bi_task_cancel.clone();
+ 						async move {
+ 							spawn_connection_child(task_cancel, async move {
+-								let mut recv = recv;
+-								let Some(prefix) = read_prefix(&mut recv).await else { return };
+-								let recv = wind_quic::PrefixedRecv::new(bytes::Bytes::copy_from_slice(&prefix), recv);
+-								if is_tuic_prefix(prefix) {
+-									if let Err(e) = handle_bi_stream(conn, send, recv, cb).await {
+-										error!("Bi stream error: {e:?}");
+-									}
+-								} else {
+-									route_non_tuic(&conn, h3.as_ref(), H3Stream::Bi(send, recv));
+-								}
++								dispatch_bi_stream(conn, send, recv, cb, h3.as_ref()).await;
+ 							});
+ 						}
+ 					},
+@@ -808,59 +863,116 @@ async fn sample_once<C: QuicConnection>(
+ 	}
+ }
+ 
++async fn dispatch_uni_stream<C: QuicConnection, CB: InboundCallback + Clone>(
++	conn: Arc<InboundCtx<C>>,
++	mut recv: C::RecvStream,
++	cb: CB,
++	h3: Option<&Arc<H3Senders<C>>>,
++) {
++	let Some(prefix) = read_prefix(&mut recv).await else { return };
++	let mut recv = wind_quic::PrefixedRecv::new(bytes::Bytes::copy_from_slice(&prefix), recv);
++	if is_tuic_prefix(prefix) {
++		if let Err(e) = handle_uni_stream(conn, recv, cb).await {
++			error!("Uni stream error: {e:?}");
++		}
++	} else if conn.is_authenticated() {
++		// Authenticated TUIC connections must NEVER route malformed streams to
++		// `route_non_tuic` or tear down the entire connection; isolate the
++		// single stream via `STOP_SENDING` only.
++		let sid = recv.id();
++		recv.stop(TUIC_ERR_MALFORMED_STREAM);
++		conn.record_malformed_stream(sid, prefix);
++	} else {
++		route_non_tuic(&conn, h3, H3Stream::Uni(recv));
++	}
++}
++
++async fn dispatch_bi_stream<C: QuicConnection, CB: InboundCallback + Clone>(
++	conn: Arc<InboundCtx<C>>,
++	mut send: C::SendStream,
++	mut recv: C::RecvStream,
++	cb: CB,
++	h3: Option<&Arc<H3Senders<C>>>,
++) {
++	let Some(prefix) = read_prefix(&mut recv).await else { return };
++	let mut recv = wind_quic::PrefixedRecv::new(bytes::Bytes::copy_from_slice(&prefix), recv);
++	if is_tuic_prefix(prefix) {
++		if let Err(e) = handle_bi_stream(conn, send, recv, cb).await {
++			error!("Bi stream error: {e:?}");
++		}
++	} else if conn.is_authenticated() {
++		let sid = recv.id();
++		recv.stop(TUIC_ERR_MALFORMED_STREAM);
++		send.reset(TUIC_ERR_MALFORMED_STREAM);
++		conn.record_malformed_stream(sid, prefix);
++	} else {
++		route_non_tuic(&conn, h3, H3Stream::Bi(send, recv));
++	}
++}
++
+ async fn handle_uni_stream<C: QuicConnection, CB: InboundCallback + Clone>(
+ 	ctx: Arc<InboundCtx<C>>,
+-	mut recv: impl AsyncRead + Unpin + Send + 'static,
++	mut recv: impl AsyncRead + QuicRecvStream + Unpin + Send + 'static,
+ 	callback: CB,
+ ) -> eyre::Result<()> {
+-	let header = read_header_exact(&mut recv, "uni stream").await?;
+-
+-	match header {
+-		CommandTag::Auth => {
+-			let mut body = [0u8; 16 + 32];
+-			recv.read_exact(&mut body)
+-				.await
+-				.map_err(|e| eyre::eyre!("Failed to read auth body: {}", e))?;
+-			let (_, auth) = wire::parse_auth(&body).map_err(|e| eyre::eyre!("Invalid auth body: {e}"))?;
+-			if let Err(e) = handle_auth(&ctx, Uuid::from_slice(auth.uuid)?, auth.token.try_into()?).await {
+-				warn!("Authentication failed: {e}");
+-			}
+-		}
+-		cmd_type => {
+-			if !ensure_authed(&ctx).await {
+-				warn!(
+-					command = ?cmd_type,
+-					"Uni stream rejected: not authenticated within {:?}",
+-					ctx.auth_timeout
+-				);
+-				return Ok(());
+-			}
+-
+-			match cmd_type {
+-				CommandTag::Packet => {
+-					let (packet, addr, payload) = read_packet_exact(&mut recv).await?;
+-					handle_udp_packet(&ctx, packet, addr, payload, &callback).await?;
+-				}
+-				CommandTag::Dissociate => {
+-					let mut body = [0u8; 2];
+-					recv.read_exact(&mut body)
+-						.await
+-						.map_err(|e| eyre::eyre!("Failed to read dissociate body: {}", e))?;
+-					let (_, assoc_id) =
+-						wire::parse_dissociate(&body).map_err(|e| eyre::eyre!("Invalid dissociate body: {e}"))?;
+-					handle_dissociate(&ctx, assoc_id).await?;
++	let res: eyre::Result<()> = async {
++		let header = read_header_exact(&mut recv, "uni stream").await?;
++
++		match header {
++			CommandTag::Auth => {
++				let mut body = [0u8; 16 + 32];
++				recv.read_exact(&mut body)
++					.await
++					.map_err(|e| eyre::eyre!("Failed to read auth body: {}", e))?;
++				let (_, auth) = wire::parse_auth(&body).map_err(|e| eyre::eyre!("Invalid auth body: {e}"))?;
++				if let Err(e) = handle_auth(&ctx, Uuid::from_slice(auth.uuid)?, auth.token.try_into()?).await {
++					warn!("Authentication failed: {e}");
+ 				}
+-				CommandTag::Heartbeat => {
+-					tracing::trace!("heartbeat received");
++			}
++			cmd_type => {
++				if !ensure_authed(&ctx).await {
++					warn!(
++						command = ?cmd_type,
++						"Uni stream rejected: not authenticated within {:?}",
++						ctx.auth_timeout
++					);
++					recv.stop(TUIC_ERR_MALFORMED_STREAM);
++					return Ok(());
+ 				}
+-				other => {
+-					warn!("Unexpected command on uni stream: {:?}", other);
++
++				match cmd_type {
++					CommandTag::Packet => {
++						let (packet, addr, payload) = read_packet_exact(&mut recv).await?;
++						handle_udp_packet(&ctx, packet, addr, payload, &callback).await?;
++					}
++					CommandTag::Dissociate => {
++						let mut body = [0u8; 2];
++						recv.read_exact(&mut body)
++							.await
++							.map_err(|e| eyre::eyre!("Failed to read dissociate body: {}", e))?;
++						let (_, assoc_id) =
++							wire::parse_dissociate(&body).map_err(|e| eyre::eyre!("Invalid dissociate body: {e}"))?;
++						handle_dissociate(&ctx, assoc_id).await?;
++					}
++					CommandTag::Heartbeat => {
++						tracing::trace!("heartbeat received");
++					}
++					other => {
++						warn!("Unexpected command on uni stream: {:?}", other);
++						recv.stop(TUIC_ERR_MALFORMED_STREAM);
++					}
+ 				}
+ 			}
+ 		}
++
++		Ok(())
+ 	}
++	.await;
+ 
+-	Ok(())
++	if res.is_err() {
++		recv.stop(TUIC_ERR_MALFORMED_STREAM);
++	}
++	res
+ }
+ 
+ async fn handle_bi_stream<C: QuicConnection, CB: InboundCallback + Clone>(
+@@ -1571,6 +1683,9 @@ pub(super) mod tests {
+ 			inbound_tag: Arc::from("test-tuic"),
+ 			active: None,
+ 			conn_cancel: CancellationToken::new(),
++			malformed_stream_count: AtomicU64::new(0),
++			last_malformed_warn_ms: AtomicU64::new(0),
++			created_at: Instant::now(),
+ 		});
+ 
+ 		let stream = get_or_create_session(&ctx, 7, &cb).await.unwrap();
+@@ -1966,7 +2081,7 @@ pub(super) mod tests {
+ 			.expect("the duplex fixture must accept the frame");
+ 		drop(writer);
+ 
+-		handle_uni_stream(ctx.clone(), recv, cb)
++		handle_uni_stream(ctx.clone(), DummyQuicStream(recv), cb)
+ 			.await
+ 			.expect("a well-formed Packet command must be forwarded, not panic");
+ 
+@@ -2045,9 +2160,162 @@ pub(super) mod tests {
+ 			inbound_tag: Arc::from("test-tuic"),
+ 			active: None,
+ 			conn_cancel: CancellationToken::new(),
++			malformed_stream_count: AtomicU64::new(0),
++			last_malformed_warn_ms: AtomicU64::new(0),
++			created_at: Instant::now(),
++		}
++	}
++
++	/// Minimal no-op [`InboundCallback`] for malformed-stream isolation tests.
++	#[derive(Clone)]
++	struct NoopCallback;
++
++	impl InboundCallback for NoopCallback {
++		#[allow(clippy::manual_async_fn)]
++		fn handle_tcpstream(
++			&self,
++			_ctx: FlowContext,
++			_stream: impl wind_core::tcp::AbstractTcpStream + 'static,
++		) -> impl std::future::Future<Output = eyre::Result<()>> + Send {
++			async { Ok(()) }
++		}
++
++		#[allow(clippy::manual_async_fn)]
++		fn handle_udpstream(
++			&self,
++			_ctx: FlowContext,
++			_udp_stream: CoreUdpStream,
++		) -> impl std::future::Future<Output = eyre::Result<()>> + Send {
++			async { Ok(()) }
+ 		}
+ 	}
+ 
++	/// Recv stream wrapper that records the last `stop(code)` call for testing.
++	struct RecordingRecvStream {
++		inner: tokio::io::DuplexStream,
++		sid: u64,
++		stopped_code: Arc<AtomicU64>,
++	}
++
++	impl AsyncRead for RecordingRecvStream {
++		fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
++			Pin::new(&mut self.inner).poll_read(cx, buf)
++		}
++	}
++
++	impl QuicRecvStream for RecordingRecvStream {
++		fn stop(&mut self, code: u64) {
++			self.stopped_code.store(code, Ordering::SeqCst);
++		}
++
++		fn id(&self) -> u64 {
++			self.sid
++		}
++	}
++
++	#[tokio::test]
++	async fn authenticated_malformed_uni_stream_does_not_close_connection() {
++		let obs = Arc::new(ConnObservations::default());
++		let conn = DummyConn {
++			blocked_uni: None,
++			obs: Some(obs.clone()),
++		};
++		let auth = Arc::new(CountingAuth {
++			known: None,
++			password: Arc::from([]),
++			lookups: AtomicUsize::new(0),
++		});
++		let ctx = unauthenticated_test_ctx(conn, auth);
++		ctx.auth.send_replace(AuthState::Authenticated(UserId::from("authed-user")));
++		let ctx = Arc::new(ctx);
++
++		// Simulate Shadowrocket's `[0x05, 0xC1]` unknown command 193 on uni stream.
++		let (mut writer, reader) = tokio::io::duplex(64);
++		tokio::io::AsyncWriteExt::write_all(&mut writer, &[0x05, 0xC1, 0x00, 0x01])
++			.await
++			.unwrap();
++		drop(writer);
++
++		dispatch_uni_stream(ctx.clone(), DummyQuicStream(reader), NoopCallback, None).await;
++
++		assert!(
++			obs.closes.lock().unwrap().is_empty(),
++			"authenticated connection must NOT be closed on malformed uni stream"
++		);
++		assert_eq!(ctx.malformed_stream_count.load(Ordering::Relaxed), 1);
++	}
++
++	#[tokio::test]
++	async fn unauthenticated_malformed_uni_stream_still_closes_connection() {
++		let obs = Arc::new(ConnObservations::default());
++		let conn = DummyConn {
++			blocked_uni: None,
++			obs: Some(obs.clone()),
++		};
++		let auth = Arc::new(CountingAuth {
++			known: None,
++			password: Arc::from([]),
++			lookups: AtomicUsize::new(0),
++		});
++		let ctx = auth_test_ctx(conn, auth);
++
++		let (mut writer, reader) = tokio::io::duplex(64);
++		tokio::io::AsyncWriteExt::write_all(&mut writer, &[0x05, 0xC1])
++			.await
++			.unwrap();
++		drop(writer);
++
++		dispatch_uni_stream(ctx.clone(), DummyQuicStream(reader), NoopCallback, None).await;
++
++		assert_eq!(
++			obs.closes.lock().unwrap().len(),
++			1,
++			"unauthenticated connection without masquerade must still close"
++		);
++	}
++
++	#[tokio::test]
++	async fn handle_uni_stream_stops_stream_on_unexpected_command_and_read_error() {
++		let auth = Arc::new(CountingAuth {
++			known: None,
++			password: Arc::from([]),
++			lookups: AtomicUsize::new(0),
++		});
++		let ctx = unauthenticated_test_ctx(DummyConn::default(), auth);
++		ctx.auth.send_replace(AuthState::Authenticated(UserId::from("authed-user")));
++		let ctx = Arc::new(ctx);
++
++		// Case 1: Unexpected Connect (0x01) command on uni stream -> STOP_SENDING(0x100).
++		let stopped = Arc::new(AtomicU64::new(0));
++		let (mut writer, reader) = tokio::io::duplex(64);
++		tokio::io::AsyncWriteExt::write_all(&mut writer, &[0x05, 0x01])
++			.await
++			.unwrap();
++		drop(writer);
++		let recv = RecordingRecvStream {
++			inner: reader,
++			sid: 6,
++			stopped_code: stopped.clone(),
++		};
++		handle_uni_stream(ctx.clone(), recv, NoopCallback).await.unwrap();
++		assert_eq!(stopped.load(Ordering::SeqCst), TUIC_ERR_MALFORMED_STREAM);
++
++		// Case 2: Truncated Packet body -> Err + STOP_SENDING(0x100).
++		let stopped2 = Arc::new(AtomicU64::new(0));
++		let (mut writer2, reader2) = tokio::io::duplex(64);
++		tokio::io::AsyncWriteExt::write_all(&mut writer2, &[0x05, 0x02, 0x00])
++			.await
++			.unwrap();
++		drop(writer2);
++		let recv2 = RecordingRecvStream {
++			inner: reader2,
++			sid: 10,
++			stopped_code: stopped2.clone(),
++		};
++		assert!(handle_uni_stream(ctx, recv2, NoopCallback).await.is_err());
++		assert_eq!(stopped2.load(Ordering::SeqCst), TUIC_ERR_MALFORMED_STREAM);
++	}
++
+ 	#[tokio::test]
+ 	async fn disconnect_serializes_with_identity_publication() {
+ 		let auth = Arc::new(CountingAuth {

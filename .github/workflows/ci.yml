@@ -1,0 +1,273 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TUIC_REV: "d1f0ca833dd77f2036063d6761870773a79f3b4c"
+  WIND_REV: "5ca876ae0e96ba2efc3cc2fe7b0d7d7daafb0966"
+  QUICHE_REV: "4a75e1e0781812cec88aa4d0dd300d2b13546448"
+  RUSTC_BOOTSTRAP: "1"
+  RUSTFLAGS: "--cfg reqwest_unstable"
+  AWS_LC_SYS_PREBUILT_NASM: "1"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+jobs:
+  lint-and-privacy-audit:
+    name: Lint & Privacy Audit
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PyYAML for workflow & template validation
+        run: python3 -m pip install --no-cache-dir pyyaml
+
+      - name: Check Python, Bash, and Notebook syntax
+        run: |
+          python3 -m py_compile scripts/apply_patches.py
+          bash -n scripts/build.sh scripts/verify_binary.sh
+          python3 -m json.tool notebooks/build_tuic_server_colab.ipynb >/dev/null
+
+      - name: Validate TOML and YAML syntax
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import sys
+          import tomllib
+          import yaml
+
+          root = pathlib.Path(".")
+          skip_dirs = {".git", "build", "dist", "upstream", "target", ".venv"}
+
+          def iter_files(exts: tuple[str, ...]):
+              for p in sorted(root.rglob("*")):
+                  if any(part in skip_dirs for part in p.parts):
+                      continue
+                  if p.is_file() and p.suffix in exts:
+                      yield p
+
+          toml_files = list(iter_files((".toml",)))
+          for p in toml_files:
+              with p.open("rb") as f:
+                  tomllib.load(f)
+              print(f"[OK] TOML: {p}")
+
+          yaml_files = list(iter_files((".yml", ".yaml")))
+          for p in yaml_files:
+              with p.open("r", encoding="utf-8") as f:
+                  yaml.safe_load(f)
+              print(f"[OK] YAML: {p}")
+
+          if not toml_files or not yaml_files:
+              print("ERROR: Expected TOML and YAML files to validate.", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Run repository desensitization and PII audit
+        run: |
+          python3 - <<'PY'
+          import ipaddress
+          import pathlib
+          import re
+          import sys
+
+          root = pathlib.Path(".")
+          skip_dirs = {".git", "build", "dist", "upstream", "target", ".venv", "__pycache__"}
+
+          ALLOWED_UUIDS = {
+              "00000000-0000-4000-8000-000000000000",
+              "00000000-0000-0000-0000-000000000000",
+              "ffffffff-ffff-ffff-ffff-ffffffffffff",
+          }
+          ALLOWED_IPV4 = {
+              "0.0.0.0",
+              "127.0.0.1",
+              "1.1.1.1",
+              "1.0.0.1",
+              "8.8.8.8",
+              "8.8.4.4",
+              "255.255.255.255",
+          }
+          ALLOWED_IPV6 = {
+              "::",
+              "::1",
+              "2001:4860:4860::8888",
+              "2001:4860:4860::8844",
+              "2606:4700:4700::1111",
+              "2606:4700:4700::1001",
+          }
+
+          UUID_RE = re.compile(
+              r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+          )
+          IPV4_RE = re.compile(r"(?<![\d.])((?:\d{1,3}\.){3}\d{1,3})(?![\d.])")
+          IPV6_CANDIDATE_RE = re.compile(
+              r"(?<![A-Za-z0-9:])((?:[0-9a-fA-F]{0,4}:){2,7}(?:[0-9a-fA-F]{0,4}|(?:\d{1,3}\.){3}\d{1,3}))(?![A-Za-z0-9:.])"
+          )
+          PATCH_SECTION_RE = re.compile(r"^[+ ]?\s*//\s*\d+\.\d+\.\d+\.\d+\b")
+          SECRET_RE = re.compile(
+              r"(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"
+          )
+          LOCAL_PATH_RE = re.compile(
+              r"(?:/mnt/[a-zA-Z]/|/Users/[A-Za-z0-9._-]+|/home/(?!runner\b)[A-Za-z0-9._-]+|[A-Za-z]:\\\\|/usr/local/s"
+              + r"-ui|/opt/tuic"
+              + r"-rust)"
+          )
+
+          DOC_IPV4_NETS = (
+              ipaddress.IPv4Network("192.0.2.0/24"),
+              ipaddress.IPv4Network("198.51.100.0/24"),
+              ipaddress.IPv4Network("203.0.113.0/24"),
+              ipaddress.IPv4Network("198.18.0.0/15"),
+          )
+
+          def is_allowed_ipv4(ip_obj: ipaddress.IPv4Address) -> bool:
+              ip_str = str(ip_obj)
+              if ip_str in ALLOWED_IPV4 or ip_obj.is_private or ip_obj.is_loopback:
+                  return True
+              return any(ip_obj in net for net in DOC_IPV4_NETS)
+
+          violations: list[str] = []
+
+          for path in sorted(root.rglob("*")):
+              if any(part in skip_dirs for part in path.parts) or not path.is_file():
+                  continue
+              try:
+                  content = path.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  continue
+
+              is_patch = "patches" in path.parts and path.suffix == ".patch"
+
+              for lineno, line in enumerate(content.splitlines(), start=1):
+                  if SECRET_RE.search(line):
+                      violations.append(f"{path}:{lineno}: potential private key or token literal")
+
+                  if LOCAL_PATH_RE.search(line):
+                      violations.append(f"{path}:{lineno}: private workstation or host path detected")
+
+                  for m in UUID_RE.finditer(line):
+                      val = m.group(0).lower()
+                      if val not in ALLOWED_UUIDS:
+                          violations.append(f"{path}:{lineno}: non-placeholder UUID literal '{val}'")
+
+                  if not (is_patch and PATCH_SECTION_RE.search(line)):
+                      for m in IPV4_RE.finditer(line):
+                          ip_str = m.group(1)
+                          try:
+                              ip_obj = ipaddress.IPv4Address(ip_str)
+                          except ValueError:
+                              continue
+                          if not is_allowed_ipv4(ip_obj):
+                              violations.append(f"{path}:{lineno}: non-documentation public IPv4 literal '{ip_str}'")
+
+                  for m in IPV6_CANDIDATE_RE.finditer(line):
+                      cand = m.group(1)
+                      if cand.lower() in ALLOWED_IPV6:
+                          continue
+                      try:
+                          ip6_obj = ipaddress.IPv6Address(cand)
+                      except ValueError:
+                          continue
+                      if ip6_obj.is_loopback or ip6_obj.is_unspecified:
+                          continue
+                      if ip6_obj.ipv4_mapped is not None and is_allowed_ipv4(ip6_obj.ipv4_mapped):
+                          continue
+                      if ip6_obj in ipaddress.IPv6Network("2001:db8::/32"):
+                          continue
+                      violations.append(f"{path}:{lineno}: non-documentation IPv6 literal '{cand}'")
+
+          if violations:
+              print("PRIVACY AUDIT FAILED:", file=sys.stderr)
+              for v in violations:
+                  print(f"  - {v}", file=sys.stderr)
+              sys.exit(1)
+
+          print("[PASS] Repository desensitization and PII audit passed with 0 violations.")
+          PY
+
+  test-patches-and-unit-tests:
+    name: Patch Application & Regression Unit Tests
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm libclang-dev cmake perl pkg-config git ca-certificates binutils
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Shallow checkout pinned upstream sources
+        run: |
+          mkdir -p build/quiche build/wind build/tuic
+
+          git init build/quiche
+          git -C build/quiche remote add origin https://github.com/rust-proxy/quiche.git
+          git -C build/quiche fetch --depth 1 origin "$QUICHE_REV"
+          git -C build/quiche checkout --detach FETCH_HEAD
+
+          git init build/wind
+          git -C build/wind remote add origin https://github.com/rust-proxy/wind.git
+          git -C build/wind fetch --depth 1 origin "$WIND_REV"
+          git -C build/wind checkout --detach FETCH_HEAD
+
+          git init build/tuic
+          git -C build/tuic remote add origin https://github.com/Itsusinn/tuic.git
+          git -C build/tuic fetch --depth 1 origin "$TUIC_REV"
+          git -C build/tuic checkout --detach FETCH_HEAD
+
+      - name: Apply modular patches and audit diff
+        run: python3 scripts/apply_patches.py build/tuic --patches-dir patches
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            build/tuic -> target
+            build/wind -> target
+            build/quiche -> target
+          shared-key: "ci-${{ env.TUIC_REV }}-${{ env.WIND_REV }}-${{ env.QUICHE_REV }}"
+          key: "${{ hashFiles('patches/**', 'scripts/apply_patches.py') }}"
+
+      - name: Verify Cargo local patch resolution
+        working-directory: build/tuic
+        run: |
+          cargo tree -p tuic-server --edges normal --depth 1 | tee /tmp/cargo-tree-depth1.txt
+          cargo tree -p tuic-server --edges normal > /tmp/cargo-tree-full.txt
+          grep -q 'wind-tuic .* (.*/build/wind/crates/wind-tuic)' /tmp/cargo-tree-depth1.txt
+          ! grep -q 'https://github.com/rust-proxy/wind' /tmp/cargo-tree-depth1.txt
+          grep -q 'quiche .* (.*/build/quiche/quiche)' /tmp/cargo-tree-full.txt
+          ! grep -q 'https://github.com/rust-proxy/quiche' /tmp/cargo-tree-full.txt
+
+      - name: Run regression unit tests (quiche + wind + tuic-server)
+        env:
+          CC: clang
+          CXX: clang++
+          AR: llvm-ar
+        run: |
+          cargo test --manifest-path build/quiche/Cargo.toml -p quiche --features internal --lib -- recovery::congestion
+          cargo test --manifest-path build/quiche/Cargo.toml -p quiche --features internal --lib -- recovery::gcongestion::bbr2
+          cargo test --manifest-path build/quiche/Cargo.toml -p quiche --features internal --lib -- flowcontrol
+          cargo test --manifest-path build/wind/Cargo.toml -p wind-quic --lib
+          cargo test --manifest-path build/wind/Cargo.toml -p wind-tuic --lib
+          cargo test --manifest-path build/tuic/Cargo.toml -p tuic-server --lib --features jemallocator
