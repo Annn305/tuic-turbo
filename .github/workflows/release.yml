@@ -230,10 +230,13 @@ jobs:
             sha256sum -c SHA256SUMS.txt --ignore-missing
             ```
 
-            ### Upstream Baseline & License
-            - `Itsusinn/tuic` `v2.1.0` (`d1f0ca83`) · `GPL-3.0`
-            - `rust-proxy/wind` (`5ca876ae`) · `AGPL-3.0`
-            - `rust-proxy/quiche` (`4a75e1e0`) · `BSD-2-Clause`
+            ### Upstream Attribution & License
+            This project is an open, auditable modular patchset built upon the foundational work of:
+            - [`EAimTY`](https://github.com/EAimTY) — Original TUIC protocol & Rust implementation
+            - [`Itsusinn/tuic`](https://github.com/Itsusinn/tuic) `v2.1.0` (`d1f0ca83`) · `GPL-3.0`
+            - [`rust-proxy/wind`](https://github.com/rust-proxy/wind) (`5ca876ae`) · `AGPL-3.0`
+            - [`rust-proxy/quiche`](https://github.com/rust-proxy/quiche) (`4a75e1e0`) · `BSD-2-Clause`
+            - Please report patch-specific issues in `Annn305/tuic-turbo` rather than upstream repositories.
             - Combined binaries are licensed under `AGPL-3.0`. See `LICENSE` and `THIRD_PARTY_NOTICES.md` inside each archive.
           files: |
             artifacts/*.tar.gz

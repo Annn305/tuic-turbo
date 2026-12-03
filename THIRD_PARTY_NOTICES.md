@@ -1,14 +1,21 @@
-# Third-Party Notices and License Compliance
+# Third-Party Notices, Upstream Attribution, and Community Guidelines
 
-`tuic-turbo` distributes modular `.patch` series, build scripts, and prebuilt binaries targeting **TUIC v2.1.0-turbo**.
+`tuic-turbo` distributes modular `.patch` series, build scripts, and prebuilt binaries targeting **TUIC v2.1.0-turbo**. It is a community-respectful patch distribution built directly on top of the upstream projects below — never a replacement or misrepresentation of their original work.
 
-## Upstream Components
+## Upstream Authors & Components
 
-| Component | Repository | Pinned Version / Commit | License |
+| Component | Upstream Authors / Maintainers | Pinned Version / Commit | License |
 | :--- | :--- | :--- | :--- |
-| **tuic** | <https://github.com/Itsusinn/tuic> | `v2.1.0` (`d1f0ca833dd77f2036063d6761870773a79f3b4c`) | `GPL-3.0-or-later` (`GPL-3.0`) |
-| **wind** | <https://github.com/rust-proxy/wind> | `5ca876ae0e96ba2efc3cc2fe7b0d7d7daafb0966` | `AGPL-3.0-or-later` (`AGPL-3.0`) |
-| **quiche** | <https://github.com/rust-proxy/quiche> | `4a75e1e0781812cec88aa4d0dd300d2b13546448` | `BSD-2-Clause` |
+| **TUIC Protocol & Original Rust Project** | [`EAimTY`](https://github.com/EAimTY) | Original TUIC v5 design & codebase | `GPL-3.0-or-later` |
+| **tuic (`tuic-server`)** | [`Itsusinn/tuic`](https://github.com/Itsusinn/tuic) | `v2.1.0` (`d1f0ca833dd77f2036063d6761870773a79f3b4c`) | `GPL-3.0-or-later` (`GPL-3.0`) |
+| **wind (`wind-core`, `wind-quic`, `wind-tuic`)** | [`rust-proxy/wind`](https://github.com/rust-proxy/wind) | `5ca876ae0e96ba2efc3cc2fe7b0d7d7daafb0966` | `AGPL-3.0-or-later` (`AGPL-3.0`) |
+| **quiche (`quiche`, `tokio-quiche`)** | [`rust-proxy/quiche`](https://github.com/rust-proxy/quiche) (fork of [`cloudflare/quiche`](https://github.com/cloudflare/quiche)) | `4a75e1e0781812cec88aa4d0dd300d2b13546448` | `BSD-2-Clause` |
+
+## Community Etiquette
+
+- **Clear Attribution**: All foundational protocol, TLS/ECH, masquerade, and QUIC/BoringSSL transport capabilities belong to the upstream authors listed above. `tuic-turbo` only contributes the modular cross-ocean patches under `patches/` and automation tooling under `scripts/`.
+- **Issue Routing**: Please verify whether an issue reproduces on unpatched upstream commits before opening upstream tickets. Issues specific to `v2.1.0-turbo` builds or `[backend.quiche.turbo]` behavior belong in `Annn305/tuic-turbo`.
+- **Upstreaming Welcome**: General bug fixes in this patchset (such as `bbr_exit_recovery()` and `LegacyRecovery::recent_lost`) are provided transparently as isolated `.patch` files for easy review or upstream adoption.
 
 ## Copyleft & Combined Work Compliance
 
